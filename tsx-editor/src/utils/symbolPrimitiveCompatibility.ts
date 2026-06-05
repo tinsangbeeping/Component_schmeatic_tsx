@@ -1,5 +1,13 @@
 import { SymbolShape } from '../types/symbolDocument'
 
+const flipArcDirection = (
+  direction: 'clockwise' | 'counterclockwise' | undefined
+): 'clockwise' | 'counterclockwise' | undefined => {
+  if (direction === 'clockwise') return 'counterclockwise'
+  if (direction === 'counterclockwise') return 'clockwise'
+  return undefined
+}
+
 export type TscircuitSymbolPrimitive =
   | {
       kind: 'schematicline'
@@ -81,14 +89,15 @@ export const symbolShapeToTscircuitPrimitive = (shape: SymbolShape): TscircuitSy
   }
 
   if (shape.kind === 'schematicarc') {
+    const direction = flipArcDirection(shape.direction)
     return {
       kind: 'schematicarc',
       props: {
         center: { x: shape.cx, y: shape.cy },
         radius: shape.radius,
-        startAngleDegrees: shape.startAngle,
-        endAngleDegrees: shape.endAngle,
-        direction: shape.direction
+        startAngleDegrees: direction ? shape.endAngle : shape.startAngle,
+        endAngleDegrees: direction ? shape.startAngle : shape.endAngle,
+        direction
       }
     }
   }
@@ -163,14 +172,15 @@ export const tscircuitArcToSymbolArc = (input: {
   const direction: 'clockwise' | 'counterclockwise' | undefined = rawDirection === 'clockwise' || rawDirection === 'counterclockwise'
     ? rawDirection
     : undefined
+  const symbolDirection = flipArcDirection(direction)
   const start = toFinite(input.startAngle ?? input.startAngleDegrees)
   const end = toFinite(input.endAngle ?? input.endAngleDegrees)
   return {
     cx: toFinite(input.cx ?? input.center?.x ?? input.x),
     cy: toFinite(input.cy ?? input.center?.y ?? input.y),
     radius: Math.abs(toFinite(input.radius)),
-    startAngle: start,
-    endAngle: end,
-    direction
+    startAngle: direction ? end : start,
+    endAngle: direction ? start : end,
+    direction: symbolDirection
   }
 }

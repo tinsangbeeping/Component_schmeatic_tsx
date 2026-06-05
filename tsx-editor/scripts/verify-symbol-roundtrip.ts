@@ -105,7 +105,7 @@ const run = () => {
   assert(generatedTsx.includes('<schematicline x1={10} y1={100} x2={120} y2={86} />'), 'exported TSX must flip schematicline Y coordinates into tscircuit space')
   assert(generatedTsx.includes('<schematicrect schX={70} schY={45} width={46} height={18} />'), 'exported TSX must preserve rect center while flipping Y into tscircuit space')
   assert(generatedTsx.includes('<schematiccircle center={{x: 120, y: 84}} radius={20} />'), 'exported TSX must use circle center/radius props in tscircuit Y space')
-  assert(generatedTsx.includes('<schematicarc center={{x: 84, y: 64}} radius={12} startAngleDegrees={0} endAngleDegrees={180} direction="clockwise" />'), 'exported TSX must preserve declared tscircuit arc angles/direction')
+  assert(generatedTsx.includes('<schematicarc center={{x: 84, y: 64}} radius={12} startAngleDegrees={180} endAngleDegrees={0} direction="counterclockwise" />'), 'exported TSX must translate arc direction/angles into tscircuit visual space')
   assert(generatedTsx.includes('<port name="VIN" direction="left" side="left" order={0} schX={0} schY={84} />'), 'exported TSX must use official port schX/schY props in flipped Y space')
   assert(generatedTsx.includes('<port name="VIN"'), 'exported TSX should include ports')
 
@@ -145,8 +145,8 @@ const run = () => {
     direction: arcTag.match(/direction\s*=\s*"([^"]+)"/)?.[1]
   })
   assert(parsedArc.center.x === 84 && parsedArc.center.y === 64, 'schematicarc center semantic parse mismatch')
-  assert(parsedArc.startAngleDegrees === 0 && parsedArc.endAngleDegrees === 180, 'schematicarc angle semantic parse mismatch')
-  assert(parsedArc.direction === 'clockwise', 'schematicarc direction semantic parse mismatch')
+  assert(parsedArc.startAngleDegrees === 180 && parsedArc.endAngleDegrees === 0, 'schematicarc angle semantic parse mismatch')
+  assert(parsedArc.direction === 'counterclockwise', 'schematicarc direction semantic parse mismatch')
 
   // A: Symbol Maker -> placed instance (geometry+ports survive symbol extraction path)
   const fsMapA: FSMap = {
@@ -196,7 +196,7 @@ const run = () => {
     { id: 'arc-quarter', kind: 'schematicarc', cx: 50, cy: 30, radius: 17, startAngle: 180, endAngle: 270, direction: 'clockwise' }
   ]
   const quarterArcTsx = generateSymbolTsx(quarterArcDoc)
-  assert(quarterArcTsx.includes('<schematicarc center={{x: 50, y: 50}} radius={17} startAngleDegrees={180} endAngleDegrees={270} direction="clockwise" />'), 'C: top-left quarter arc must export declared tscircuit angles/direction literally')
+  assert(quarterArcTsx.includes('<schematicarc center={{x: 50, y: 50}} radius={17} startAngleDegrees={270} endAngleDegrees={180} direction="counterclockwise" />'), 'C: top-left quarter arc must export with tscircuit visual direction mapping')
   const reimportedQuarterArc = importSymbolTsxToDocument(quarterArcTsx, 'quarterArc')
   const quarterArcRoundtrip = reimportedQuarterArc.shapes.find(shape => shape.kind === 'schematicarc') as any
   assert(quarterArcRoundtrip.startAngle === 180, 'C: quarter arc startAngle changed during roundtrip')
@@ -219,7 +219,7 @@ const run = () => {
     { id: 'arc-angled', kind: 'schematicarc', cx: 60, cy: 40, radius: 16, startAngle: 90, endAngle: 210, direction: 'clockwise' }
   ]
   const angledArcTsx = generateSymbolTsx(angledArcDoc)
-  assert(angledArcTsx.includes('<schematicarc center={{x: 60, y: 40}} radius={16} startAngleDegrees={90} endAngleDegrees={210} direction="clockwise" />'), 'C: 90-210 clockwise arc must export declared tscircuit angles/direction literally')
+  assert(angledArcTsx.includes('<schematicarc center={{x: 60, y: 40}} radius={16} startAngleDegrees={210} endAngleDegrees={90} direction="counterclockwise" />'), 'C: 90-210 clockwise arc must export with tscircuit visual direction mapping')
   const reimportedAngledArc = importSymbolTsxToDocument(angledArcTsx, 'angledArc')
   const angledArcRoundtrip = reimportedAngledArc.shapes.find(shape => shape.kind === 'schematicarc') as any
   assert(angledArcRoundtrip.startAngle === 90, 'C: angled arc startAngle changed during roundtrip')
@@ -258,9 +258,10 @@ const run = () => {
         direction: tag.match(/direction\s*=\s*"([^"]+)"/)?.[1]
       })
       assert(parsed.radius === arcFixtureCases[index].radius, `C: ${direction} arc fixture radius mismatch`)
-      assert(parsed.startAngleDegrees === arcFixtureCases[index].startAngle, `C: ${direction} arc fixture exported start angle mismatch`)
-      assert(parsed.endAngleDegrees === arcFixtureCases[index].endAngle, `C: ${direction} arc fixture exported end angle mismatch`)
-      assert(parsed.direction === direction, `C: ${direction} arc fixture exported direction mismatch`)
+      const expectedDirection = direction === 'clockwise' ? 'counterclockwise' : 'clockwise'
+      assert(parsed.startAngleDegrees === arcFixtureCases[index].endAngle, `C: ${direction} arc fixture exported start angle mismatch`)
+      assert(parsed.endAngleDegrees === arcFixtureCases[index].startAngle, `C: ${direction} arc fixture exported end angle mismatch`)
+      assert(parsed.direction === expectedDirection, `C: ${direction} arc fixture exported direction mismatch`)
     })
 
     const roundtrip = importSymbolTsxToDocument(fixtureTsx, `arcFixture${direction}`)

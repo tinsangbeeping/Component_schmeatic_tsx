@@ -2,6 +2,7 @@ import type { DiagramBlock, DiagramEdge, RawBlock, RawEdge } from '../../types/b
 
 const BLOCK_W = 190
 const BLOCK_H = 82
+const NET_HUB_SIZE = 24
 
 function colorFor(kind: string) {
   if (kind === 'supply') return '#7c3aed'
@@ -27,8 +28,8 @@ export function createInitialDiagramState(rawBlocks: RawBlock[], rawEdges: RawEd
       memberComponentIds: block.memberComponentIds,
       x: 80 + (index % 4) * 240,
       y: 80 + Math.floor(index / 4) * 150,
-      width: isHub ? 120 : BLOCK_W,
-      height: isHub ? 58 : BLOCK_H,
+      width: isHub ? NET_HUB_SIZE : BLOCK_W,
+      height: isHub ? NET_HUB_SIZE : BLOCK_H,
       color: colorFor(block.kind),
     }
   })
@@ -172,8 +173,8 @@ export function autoLayoutDiagram(blocks: DiagramBlock[], edges: DiagramEdge[]) 
           ...child,
           x,
           y: startY + index * rowHeight,
-          width: Math.min(220, child.width),
-          height: 66,
+          width: child.kind === 'connector' ? child.width : Math.min(220, child.width),
+          height: child.kind === 'connector' ? child.height : 66,
         })
       })
     }
@@ -323,8 +324,8 @@ export function ungroupDiagramBlock(
         memberComponentIds: raw.memberComponentIds,
         x: target.x + (index % 2) * 230,
         y: target.y + Math.floor(index / 2) * 130,
-        width: isHub ? 120 : BLOCK_W,
-        height: isHub ? 58 : BLOCK_H,
+        width: isHub ? NET_HUB_SIZE : BLOCK_W,
+        height: isHub ? NET_HUB_SIZE : BLOCK_H,
         color: colorFor(raw.kind),
       }
     })
