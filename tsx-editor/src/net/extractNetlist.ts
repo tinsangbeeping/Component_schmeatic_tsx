@@ -54,11 +54,11 @@ class UnionFind {
 const endpointKey = (componentId: string, pinName: string) => `${componentId}::${pinName}`
 
 const isNetLike = (component: PlacedComponent | undefined) =>
-  !!component && (component.catalogId === 'net' || component.catalogId === 'netport')
+  !!component && (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'powersymbol')
 
 const explicitNetName = (component: PlacedComponent | undefined): string => {
   if (!component) return ''
-  if (component.catalogId === 'net' || component.catalogId === 'netport') {
+  if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'powersymbol') {
     return String(component.props.netName || component.props.name || component.name || '').trim().toUpperCase()
   }
   return ''

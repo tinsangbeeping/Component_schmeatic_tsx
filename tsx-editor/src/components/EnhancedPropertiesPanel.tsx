@@ -98,6 +98,12 @@ export const EnhancedPropertiesPanel: React.FC<EnhancedPropertiesPanelProps> = (
   const relevantConnections = connections.filter(
     c => selectedComponent && (c.from.componentId === selectedComponent.id || c.to.componentId === selectedComponent.id)
   )
+  const selectedTypeLabel = selectedComponent?.catalogId === 'public-port'
+    ? 'InterfacePort'
+    : selectedComponent?.catalogId || ''
+  const selectedNameLabel = selectedComponent?.catalogId === 'public-port'
+    ? 'Interface Port:'
+    : 'Component:'
 
   const renderCustomChipEditor = () => {
     if (!selectedComponent || selectedComponent.catalogId !== 'customchip') return null
@@ -436,7 +442,7 @@ export const EnhancedPropertiesPanel: React.FC<EnhancedPropertiesPanelProps> = (
             {selectedComponent ? (
               <div>
                 <div className="property-group">
-                  <label>Component:</label>
+                  <label>{selectedNameLabel}</label>
                   <input
                     type="text"
                     value={selectedComponent.name}
@@ -445,7 +451,7 @@ export const EnhancedPropertiesPanel: React.FC<EnhancedPropertiesPanelProps> = (
                 </div>
                 <div className="property-group">
                   <label>Type:</label>
-                  <input type="text" value={selectedComponent.catalogId} readOnly />
+                  <input type="text" value={selectedTypeLabel} readOnly />
                 </div>
                 <div className="property-group">
                   <label>Position X:</label>
@@ -543,4 +549,3 @@ export const EnhancedPropertiesPanel: React.FC<EnhancedPropertiesPanelProps> = (
     </div>
   )
 }
-

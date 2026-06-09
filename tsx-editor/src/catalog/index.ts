@@ -19,6 +19,7 @@ import {
   TraceItem,
   NetLabelItem,
   NetItem,
+  PowerSymbolItem,
   JumperItem,
   SolderJumperItem
 } from './connectivity'
@@ -52,6 +53,7 @@ export const CATALOG: Record<string, CatalogItem> = {
   // Connectivity
   trace: TraceItem,
   netlabel: NetLabelItem,
+  powersymbol: PowerSymbolItem,
   net: NetItem,
   jumper: JumperItem,
   solderjumper: SolderJumperItem,

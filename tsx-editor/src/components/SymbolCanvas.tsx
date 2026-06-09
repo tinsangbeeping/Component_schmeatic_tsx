@@ -483,6 +483,7 @@ export const SymbolCanvas: React.FC<SymbolCanvasProps> = ({
       fill: 'none' as const,
       opacity: isDraft ? 0.6 : 1,
       onMouseDown: (event: React.MouseEvent) => {
+        if (toolMode !== 'select') return
         event.stopPropagation()
         if (event.ctrlKey || event.metaKey) {
           if (selected?.kind === 'multi') {
@@ -548,6 +549,7 @@ export const SymbolCanvas: React.FC<SymbolCanvasProps> = ({
         fill={isSelected ? '#2ea8ff' : '#f2f2f2'}
         fontSize={8}
         onMouseDown={(event) => {
+          if (toolMode !== 'select') return
           event.stopPropagation()
           if (event.ctrlKey || event.metaKey) {
             if (selected?.kind === 'multi') {
@@ -645,6 +647,7 @@ export const SymbolCanvas: React.FC<SymbolCanvasProps> = ({
               <g
                 key={port.id}
                 onMouseDown={(event) => {
+                  if (toolMode !== 'select') return
                   event.stopPropagation()
                   if (event.ctrlKey || event.metaKey) {
                     if (selected?.kind === 'multi') {

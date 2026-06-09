@@ -301,16 +301,17 @@ function App() {
   }
 
   const createNewSymbolEditorFile = () => {
-    const baseName = prompt('New symbol maker document name:', 'MySymbol')?.trim()
-    if (!baseName) return
+    let symbolIndex = 1
+    let baseName = 'MySymbol'
+    let editorPath = getSymbolEditorPathFromName(baseName)
+
+    while (fsMap[editorPath]) {
+      symbolIndex += 1
+      baseName = `MySymbol${symbolIndex}`
+      editorPath = getSymbolEditorPathFromName(baseName)
+    }
 
     const doc = createSymbolDocument(baseName)
-    const editorPath = getSymbolEditorPathFromName(doc.name)
-
-    if (fsMap[editorPath]) {
-      setActiveFilePath(editorPath)
-      return
-    }
 
     setFSMap({
       ...fsMap,
@@ -321,9 +322,14 @@ function App() {
 
   const saveSymbolDocument = (nextDocument: SymbolDocument) => {
     if (!isSymbolEditorFile) return
+    const generatedTsxPath = getGeneratedSymbolTsxPath(nextDocument.name)
+    const syncedGeneratedSymbol = fsMap[generatedTsxPath] !== undefined
+      ? { [generatedTsxPath]: generateSymbolTsx(nextDocument) }
+      : {}
     setFSMap({
       ...fsMap,
-      [activeFilePath]: JSON.stringify(nextDocument, null, 2)
+      [activeFilePath]: JSON.stringify(nextDocument, null, 2),
+      ...syncedGeneratedSymbol
     })
   }
 
@@ -836,6 +842,10 @@ function App() {
                         ? { name: nextName, netName: nextName }
                         : component.catalogId === 'netport'
                         ? { name: nextName, netName: nextName }
+                        : component.catalogId === 'powersymbol'
+                        ? { name: nextName, netName: nextName, variant: 'power', isPowerSymbol: true }
+                        : component.catalogId === 'public-port'
+                        ? { publicPortName: nextName }
                         : component.catalogId === 'netlabel'
                         ? { net: nextName }
                         : null

@@ -1,5 +1,5 @@
 import React from 'react'
-import { ElectricalDirection, SymbolDocument, SymbolSelection, SymbolShape } from '../types/symbolDocument'
+import { ElectricalDirection, SymbolDocument, SymbolPortSide, SymbolSelection, SymbolShape } from '../types/symbolDocument'
 
 interface SymbolPropertiesPanelProps {
   document: SymbolDocument
@@ -22,6 +22,65 @@ const updateShape = (document: SymbolDocument, shapeId: string, updater: (shape:
 }
 
 const electricalDirections: ElectricalDirection[] = ['input', 'output', 'inout', 'passive']
+const portSides: SymbolPortSide[] = ['left', 'right', 'top', 'bottom']
+
+const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value))
+
+const snapPortToSide = (
+  port: SymbolDocument['ports'][number],
+  side: SymbolPortSide,
+  width: number,
+  height: number
+): SymbolDocument['ports'][number] => {
+  if (side === 'left') return { ...port, side, schX: 0, schY: clamp(port.schY, 0, height) }
+  if (side === 'right') return { ...port, side, schX: width, schY: clamp(port.schY, 0, height) }
+  if (side === 'top') return { ...port, side, schX: clamp(port.schX, 0, width), schY: 0 }
+  return { ...port, side, schX: clamp(port.schX, 0, width), schY: height }
+}
+
+const updatePort = (
+  document: SymbolDocument,
+  portId: string,
+  updater: (port: SymbolDocument['ports'][number]) => SymbolDocument['ports'][number]
+): SymbolDocument => {
+  return {
+    ...document,
+    ports: document.ports.map(port => (port.id === portId ? updater(port) : port))
+  }
+}
+
+const withTransistorPorts = (document: SymbolDocument): SymbolDocument => {
+  const existingByName = new Set(document.ports.map(port => port.name.trim().toUpperCase()).filter(Boolean))
+  const presets: Array<{
+    id: string
+    name: string
+    side: SymbolPortSide
+    schX: number
+    schY: number
+    electricalDirection: ElectricalDirection
+  }> = [
+    { id: 'port-B', name: 'B', side: 'left', schX: 0, schY: document.height / 2, electricalDirection: 'input' },
+    { id: 'port-C', name: 'C', side: 'top', schX: document.width * 0.65, schY: 0, electricalDirection: 'passive' },
+    { id: 'port-E', name: 'E', side: 'bottom', schX: document.width * 0.65, schY: document.height, electricalDirection: 'passive' }
+  ]
+
+  const nextPorts = presets
+    .filter(port => !existingByName.has(port.name))
+    .map((port, index) => snapPortToSide({
+      id: `${port.id}-${Date.now()}-${index}`,
+      name: port.name,
+      side: port.side,
+      schX: port.schX,
+      schY: port.schY,
+      electricalDirection: port.electricalDirection,
+      order: index
+    }, port.side, document.width, document.height))
+
+  return {
+    ...document,
+    ports: [...document.ports, ...nextPorts]
+  }
+}
 
 export const SymbolPropertiesPanel: React.FC<SymbolPropertiesPanelProps> = ({
   document,
@@ -86,6 +145,7 @@ export const SymbolPropertiesPanel: React.FC<SymbolPropertiesPanelProps> = ({
         </div>
 
         <button className="btn btn-primary" onClick={onExportTsx}>Export Symbol TSX</button>
+        <button className="btn btn-secondary" onClick={() => onDocumentChange(withTransistorPorts(document))}>Set B C E Ports</button>
 
         <div style={{ marginTop: 8, fontSize: 12, color: '#aaa' }}>
           Selected: {selectedShape
@@ -195,9 +255,33 @@ export const SymbolPropertiesPanel: React.FC<SymbolPropertiesPanelProps> = ({
             >
               {electricalDirections.map(direction => <option key={direction} value={direction}>{direction}</option>)}
             </select>
+            <select
+              value={selectedPort.side}
+              onChange={e => onDocumentChange(updatePort(
+                document,
+                selectedPort.id,
+                port => snapPortToSide(port, e.target.value as SymbolPortSide, document.width, document.height)
+              ))}
+            >
+              {portSides.map(side => <option key={side} value={side}>{side}</option>)}
+            </select>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <input type="number" value={selectedPort.schX} onChange={e => onDocumentChange({ ...document, ports: document.ports.map(port => port.id === selectedPort.id ? { ...port, schX: toNumber(e.target.value, selectedPort.schX) } : port) })} />
-              <input type="number" value={selectedPort.schY} onChange={e => onDocumentChange({ ...document, ports: document.ports.map(port => port.id === selectedPort.id ? { ...port, schY: toNumber(e.target.value, selectedPort.schY) } : port) })} />
+              <input
+                type="number"
+                value={selectedPort.schX}
+                onChange={e => onDocumentChange(updatePort(document, selectedPort.id, port => {
+                  const next = { ...port, schX: toNumber(e.target.value, selectedPort.schX) }
+                  return snapPortToSide(next, next.side, document.width, document.height)
+                }))}
+              />
+              <input
+                type="number"
+                value={selectedPort.schY}
+                onChange={e => onDocumentChange(updatePort(document, selectedPort.id, port => {
+                  const next = { ...port, schY: toNumber(e.target.value, selectedPort.schY) }
+                  return snapPortToSide(next, next.side, document.width, document.height)
+                }))}
+              />
             </div>
             <button
               className="btn btn-secondary"

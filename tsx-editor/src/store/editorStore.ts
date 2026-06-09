@@ -29,6 +29,11 @@ import {
   exportWorkspaceJson,
   importWorkspaceJson
 } from './workspaceFs'
+import {
+  incrementSaveWorkspacesToStorageCalls,
+  trackEditorStateSizes,
+  trackLocalStorageWrite
+} from '../utils/devInstrumentation'
 
 // Round 0 DEBUG — set to true in browser console: window.__NETPORT_DEBUG = true
 const NETPORT_DEBUG = () => typeof window !== 'undefined' && !!(window as any).__NETPORT_DEBUG
@@ -39,6 +44,10 @@ import { inferNetRole, NetRegistry, NetRole } from '../net/NetRegistry'
 import { inferPowerDistributionStrategy } from '../net/NetRegistry'
 import type { ExportGraph } from '../types/exportGraph'
 import { compileExportGraphToTSXNodes } from '../utils/exportCompiler'
+import type { CircuitJsonExportDocument, CircuitJsonSelector } from '../types/circuitJson'
+import { buildCustomChipLayout } from '../utils/customChipLayout'
+import { createSymbolDocument, generateSymbolTsx, importSymbolTsxToDocument } from '../utils/symbolDocument'
+import type { SymbolDocument, SymbolPortSide } from '../types/symbolDocument'
 
 interface EditorStore extends EditorState {
   codeViewTab: 'source' | 'export'
@@ -519,7 +528,11 @@ const saveWorkspacesToStorage = (workspaces: Record<string, WorkspaceData>, acti
   if (typeof localStorage === 'undefined') return
   try {
     const stored: StoredWorkspaceState = { workspaces, activeWorkspaceId }
-    localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(stored))
+    const payload = JSON.stringify(stored)
+    incrementSaveWorkspacesToStorageCalls()
+    trackLocalStorageWrite(new TextEncoder().encode(payload).length)
+    trackEditorStateSizes({ fsMap: workspaces[activeWorkspaceId]?.fsMap })
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, payload)
   } catch (e) {
     console.warn('Failed to save workspaces to localStorage:', e)
   }
@@ -879,7 +892,77 @@ class NetUnionFind {
 
 const isNetLikeComponent = (component: PlacedComponent | undefined): boolean => {
   if (!component) return false
-  return component.catalogId === 'net' || component.catalogId === 'netport'
+  return component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'powersymbol'
+}
+
+const isPowerNetMarker = (component: PlacedComponent | undefined): boolean => {
+  if (!component) return false
+  return (
+    component.catalogId === 'powersymbol'
+    || (
+      component.catalogId === 'netport'
+      && (
+        component.props.variant === 'power'
+        || component.props.isPowerSymbol === true
+      )
+    )
+  )
+}
+
+const normalizeNetMarkerComponent = (component: PlacedComponent): PlacedComponent => {
+  if (component.catalogId === 'powersymbol') {
+    const canonicalName = canonicalizeNetName(String(
+      component.props.netName ||
+      component.props.name ||
+      component.name ||
+      'GND'
+    )) || 'GND'
+    const role = inferNetRole(canonicalName)
+    return {
+      ...component,
+      catalogId: 'netport',
+      name: canonicalName,
+      props: {
+        ...component.props,
+        name: canonicalName,
+        netName: canonicalName,
+        role,
+        netRole: role,
+        variant: 'power',
+        isPowerSymbol: true
+      }
+    }
+  }
+
+  if (component.catalogId === 'netport') {
+    const explicitVariant = String(component.props.variant || '').trim().toLowerCase()
+    const variant = explicitVariant === 'power' || component.props.isPowerSymbol === true ? 'power' : 'port'
+    const canonicalName = canonicalizeNetName(String(
+      component.props.netName ||
+      component.props.name ||
+      component.name ||
+      ''
+    ))
+    if (!canonicalName) return component
+
+    return {
+      ...component,
+      name: canonicalName,
+      props: {
+        ...component.props,
+        name: canonicalName,
+        netName: canonicalName,
+        variant,
+        isPowerSymbol: variant === 'power'
+      }
+    }
+  }
+
+  return component
+}
+
+const normalizeNetMarkerComponents = (components: PlacedComponent[]): PlacedComponent[] => {
+  return components.map(normalizeNetMarkerComponent)
 }
 
 const isPublicPortComponent = (component: PlacedComponent | undefined): boolean => {
@@ -887,7 +970,7 @@ const isPublicPortComponent = (component: PlacedComponent | undefined): boolean 
 }
 
 const getComponentNetName = (component: PlacedComponent): string => {
-  return String(component.props.netName || component.props.name || component.name || '').trim().toUpperCase()
+  return String(component.props.netName || component.props.net || component.props.name || component.name || '').trim().toUpperCase()
 }
 
 const getRoleRank = (role: NetRole): number => {
@@ -1482,23 +1565,104 @@ const parseFileToCanvas = (filePath: string, fsMap: FSMap): { components: Placed
   }
 
   const body = bodyMatch[1]
+  const inlineSymbolChipRegex = /<chip\b([\s\S]*?)\bsymbol\s*=\s*\{\s*<symbol\b[^>]*>([\s\S]*?)<\/symbol>\s*\}\s*([\s\S]*?)\/>/g
   const components: PlacedComponent[] = []
   const wires: WireConnection[] = []
   const nameToId = new Map<string, string>()
   const importedNameMap = new Map<string, string>()
   const netRegistry = new NetRegistry()
 
-  const componentRegex = /<([A-Za-z_][A-Za-z0-9_]*)\s+([^>]*?)\/>/g
   const usedComponentNames = new Set<string>()
+  let hasAnyExplicitCoordinates = false
+  const inlineSymbolChipMatches = [...body.matchAll(inlineSymbolChipRegex)]
+  inlineSymbolChipMatches.forEach((match) => {
+    const propsStr = `${match[1] || ''} ${match[3] || ''}`
+    const symbolBody = match[2] || ''
+    const props: Record<string, any> = {}
+    let name = ''
+    parseJsxAttributes(propsStr).forEach(({ key, kind, rawValue, parsedValue }) => {
+      if (key === 'name' && kind === 'string' && parsedValue) {
+        name = String(parsedValue)
+        return
+      }
+      if (key === 'schX' && kind === 'expr') {
+        const parsedNumber = typeof parsedValue === 'number' ? parsedValue : Number(parsedValue)
+        props.schX = Number.isFinite(parsedNumber)
+          ? schematicToPixel(parsedNumber)
+          : parseSchExpr(rawValue, isSubcircuitFile)
+        hasAnyExplicitCoordinates = true
+        return
+      }
+      if (key === 'schY' && kind === 'expr') {
+        const parsedNumber = typeof parsedValue === 'number' ? parsedValue : Number(parsedValue)
+        props.schY = Number.isFinite(parsedNumber)
+          ? schematicToPixel(parsedNumber)
+          : parseSchExpr(rawValue, isSubcircuitFile)
+        hasAnyExplicitCoordinates = true
+        return
+      }
+      if (kind === 'string') {
+        props[key] = parsedValue
+        return
+      }
+      if (kind === 'boolean') {
+        props[key] = true
+        return
+      }
+      if (kind === 'expr') {
+        const numeric = typeof parsedValue === 'number' ? parsedValue : Number(parsedValue)
+        props[key] = Number.isFinite(numeric) && String(parsedValue).trim() === String(numeric)
+          ? numeric
+          : parsedValue
+      }
+    })
+
+    if (!name) name = `U${components.length + 1}`
+    const originalName = name
+    name = getUniqueImportedComponentName(name, usedComponentNames)
+    importedNameMap.set(originalName, name)
+    Object.assign(props, deriveCustomChipPropsFromDeclaration(props))
+    const symbolDocument = importSymbolTsxToDocument(`<symbol>${symbolBody}</symbol>`, name)
+    props.symbolShapes = symbolDocument.shapes.map(shape => ({ ...shape }))
+    props.symbolPorts = symbolDocument.ports.map(port => ({
+      name: port.name,
+      schX: Number(port.schX ?? 0),
+      schY: Number(port.schY ?? 0),
+      side: port.side,
+      order: port.order !== undefined ? Number(port.order) : undefined
+    }))
+    props.symbolWidth = symbolDocument.width
+    props.symbolHeight = symbolDocument.height
+    props.ports = props.symbolPorts.map((port: any) => port.name)
+    if (props.schX === undefined && props.schY === undefined) {
+      const fallback = getDefaultImportPosition(components.length)
+      props.schX = fallback.schX
+      props.schY = fallback.schY
+    }
+    const id = `comp-${filePath}-${name}-${components.length}`
+    components.push({
+      id,
+      catalogId: 'customchip',
+      name,
+      props: {
+        ...props,
+        name
+      },
+      tsxSnippet: ''
+    })
+    nameToId.set(name, id)
+  })
+
+  const simpleBody = body.replace(inlineSymbolChipRegex, '')
+  const componentRegex = /<([A-Za-z_][A-Za-z0-9_]*)\s+([^>]*?)\/>/g
   let componentMatch
   let parseCursor = 0
   let defaultImportIndex = 0
-  let hasAnyExplicitCoordinates = false
 
-  while ((componentMatch = componentRegex.exec(body)) !== null) {
+  while ((componentMatch = componentRegex.exec(simpleBody)) !== null) {
     const tagName = componentMatch[1]
     const propsStr = componentMatch[2]
-    const leadingSegment = body.slice(parseCursor, componentMatch.index)
+    const leadingSegment = simpleBody.slice(parseCursor, componentMatch.index)
     const schXCommentMatches = [...leadingSegment.matchAll(/\{\/\*\s*\/\/\s*schX=\{([^}]+)\}\s*\*\/\}/g)]
     const schYCommentMatches = [...leadingSegment.matchAll(/\{\/\*\s*\/\/\s*schY=\{([^}]+)\}\s*\*\/\}/g)]
     const editorSchXCommentMatches = [...leadingSegment.matchAll(/\{\/\*\s*\/\/\s*editorSchX=\{([^}]+)\}\s*\*\/\}/g)]
@@ -1804,7 +1968,7 @@ const parseFileToCanvas = (filePath: string, fsMap: FSMap): { components: Placed
   const netEndpointByName = new Map<string, string>()
 
   components.forEach((component) => {
-    if (component.catalogId === 'netport') {
+    if (component.catalogId === 'netport' || component.catalogId === 'powersymbol') {
       const netName = String(component.props.netName || component.props.name || component.name || '').trim()
       if (!netName) return
       const netId = netRegistry.registerNet(netName, {
@@ -1815,7 +1979,8 @@ const parseFileToCanvas = (filePath: string, fsMap: FSMap): { components: Placed
         ...component.props,
         netId,
         netRole: netRegistry.getNetRole(netId) || inferNetRole(netName),
-        netName: netRegistry.getNetName(netId) || netName
+        netName: netRegistry.getNetName(netId) || netName,
+        ...(component.catalogId === 'powersymbol' ? { variant: 'power', isPowerSymbol: true } : {})
       }
       const canonicalName = canonicalizeNetName(netRegistry.getNetName(netId) || netName)
       if (!netEndpointByName.has(canonicalName)) {
@@ -1979,7 +2144,7 @@ const parseFileToCanvas = (filePath: string, fsMap: FSMap): { components: Placed
   }
 
   components.forEach((component) => {
-    if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'netlabel' || component.catalogId === 'public-port') return
+    if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'netlabel' || component.catalogId === 'public-port' || component.catalogId === 'powersymbol') return
     const connections = component.props.connections
     if (!connections || typeof connections !== 'object' || Array.isArray(connections)) return
 
@@ -2061,8 +2226,8 @@ const parseFileToCanvas = (filePath: string, fsMap: FSMap): { components: Placed
     })
   }
 
-  const merged = mergeElectricalNets(components, wires)
-  return { components: normalizeComponentsToViewport(merged.components), wires: merged.wires }
+  const merged = mergeElectricalNets(normalizeNetMarkerComponents(components), wires)
+  return { components: normalizeComponentsToViewport(normalizeNetMarkerComponents(merged.components)), wires: merged.wires }
 }
 
 const getCanvasStateForFile = (filePath: string, fsMap: FSMap): { components: PlacedComponent[]; wires: WireConnection[] } => {
@@ -2073,10 +2238,10 @@ const getCanvasStateForFile = (filePath: string, fsMap: FSMap): { components: Pl
   const persisted = readPersistedCanvasGraphState(filePath, fsMap)
   if (persisted) {
     return {
-      components: persisted.components.map(component => ({
+      components: normalizeNetMarkerComponents(persisted.components.map(component => ({
         ...component,
         props: { ...component.props }
-      })),
+      }))),
       wires: persisted.wires.map(wire => ({
         ...wire,
         from: { ...wire.from },
@@ -2091,7 +2256,13 @@ const getCanvasStateForFile = (filePath: string, fsMap: FSMap): { components: Pl
 
 const syncActiveCanvasFile = (state: Pick<EditorState, 'activeFilePath' | 'fsMap' | 'placedComponents' | 'wires'>): FSMap => {
   if (!isCanvasEditableFilePath(state.activeFilePath)) {
-    return withWorkspaceRegistriesInMeta(regenerateSubcircuitIndex({ ...state.fsMap }))
+    const nextFsMap = withWorkspaceRegistriesInMeta(regenerateSubcircuitIndex({ ...state.fsMap }))
+    trackEditorStateSizes({
+      fsMap: nextFsMap,
+      components: state.placedComponents,
+      wires: state.wires
+    })
+    return nextFsMap
   }
 
   const currentContent = generateFileTSX(state.activeFilePath, state.placedComponents, state.wires)
@@ -2100,9 +2271,15 @@ const syncActiveCanvasFile = (state: Pick<EditorState, 'activeFilePath' | 'fsMap
     [state.activeFilePath]: currentContent
   })
 
-  return withWorkspaceRegistriesInMeta(
+  const nextFsMap = withWorkspaceRegistriesInMeta(
     writePersistedCanvasGraphState(withSource, state.activeFilePath, state.placedComponents, state.wires)
   )
+  trackEditorStateSizes({
+    fsMap: nextFsMap,
+    components: state.placedComponents,
+    wires: state.wires
+  })
+  return nextFsMap
 }
 
 const buildPersistedCanvasState = (
@@ -2110,7 +2287,7 @@ const buildPersistedCanvasState = (
   overrides: Partial<Pick<EditorState, 'activeFilePath' | 'fsMap' | 'placedComponents' | 'wires' | 'openFilePaths'>>
 ) => {
   const activeFilePath = overrides.activeFilePath ?? state.activeFilePath
-  const placedComponents = overrides.placedComponents ?? state.placedComponents
+  const placedComponents = normalizeNetMarkerComponents(overrides.placedComponents ?? state.placedComponents)
   const wires = overrides.wires ?? state.wires
   const openFilePaths = overrides.openFilePaths ?? state.openFilePaths
   const fsMapBase = overrides.fsMap ?? state.fsMap
@@ -2118,6 +2295,8 @@ const buildPersistedCanvasState = (
   const fsMap = isCanvasEditableFilePath(activeFilePath)
     ? syncActiveCanvasFile({ activeFilePath, fsMap: fsMapBase, placedComponents, wires })
     : withWorkspaceRegistriesInMeta(regenerateSubcircuitIndex({ ...fsMapBase }))
+
+  trackEditorStateSizes({ fsMap, components: placedComponents, wires })
 
   const workspaces = {
     ...state.workspaces,
@@ -2167,6 +2346,127 @@ const netRefName = (ref: string): string | null => {
   return match ? canonicalizeNetName(match[1]) : null
 }
 
+const escapeTsxString = (value: string): string => value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+
+const formatTraceEndpointAttr = (key: 'from' | 'to', ref: string): string => {
+  return ref.startsWith('{') ? `${key}=${ref}` : `${key}="${ref}"`
+}
+
+const formatTraceSnippet = (from: string, to: string): string => {
+  return `<trace ${formatTraceEndpointAttr('from', from)} ${formatTraceEndpointAttr('to', to)} />`
+}
+
+const interfacePortConnectionRef = (portName: string): string => {
+  const safePort = sanitizeComponentName(portName)
+  const fallbackNet = canonicalizeNetName(portName)
+  return `{props.connections?.${safePort} ?? "net.${fallbackNet}"}`
+}
+
+const normalizeCustomChipFootprintForExport = (footprint: string, portCount: number): string => {
+  const clean = footprint.trim()
+  if (!clean) return ''
+  const soicMatch = clean.match(/^soic[-_]?(\d+)$/i)
+  if (soicMatch && Number(soicMatch[1]) !== portCount) return ''
+  return clean
+}
+
+const tscircuitPortDirectionFromEditorSide = (side: string): 'up' | 'down' | 'left' | 'right' => {
+  if (side === 'top') return 'up'
+  if (side === 'bottom') return 'down'
+  if (side === 'right') return 'right'
+  return 'left'
+}
+
+const toTsxNumber = (value: unknown, fallback = 0): string => {
+  const n = Number(value)
+  const safe = Number.isFinite(n) ? n : fallback
+  const rounded = Math.round(safe * 1000) / 1000
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded)
+}
+
+const symbolShapeToInlineTsx = (shape: any): string | null => {
+  if (shape.kind === 'schematicline') {
+    return `<schematicline x1={${toTsxNumber(shape.x1)}} y1={${toTsxNumber(shape.y1)}} x2={${toTsxNumber(shape.x2)}} y2={${toTsxNumber(shape.y2)}} />`
+  }
+  if (shape.kind === 'schematicrect') {
+    const width = Math.max(1, Number(shape.width || 1))
+    const height = Math.max(1, Number(shape.height || 1))
+    const hasTopLeft = Number.isFinite(Number(shape.x)) && Number.isFinite(Number(shape.y))
+    const schX = Number(shape.cx ?? shape.schX ?? (hasTopLeft ? Number(shape.x) + width / 2 : 0))
+    const schY = Number(shape.cy ?? shape.schY ?? (hasTopLeft ? Number(shape.y) + height / 2 : 0))
+    return `<schematicrect schX={${toTsxNumber(schX)}} schY={${toTsxNumber(schY)}} width={${toTsxNumber(width)}} height={${toTsxNumber(height)}} />`
+  }
+  if (shape.kind === 'schematiccircle') {
+    const cx = Number(shape.cx ?? shape.center?.x ?? 0)
+    const cy = Number(shape.cy ?? shape.center?.y ?? 0)
+    return `<schematiccircle center={{x: ${toTsxNumber(cx)}, y: ${toTsxNumber(cy)}}} radius={${toTsxNumber(shape.radius, 1)}} />`
+  }
+  if (shape.kind === 'schematicarc') {
+    const cx = Number(shape.cx ?? shape.center?.x ?? 0)
+    const cy = Number(shape.cy ?? shape.center?.y ?? 0)
+    const direction = String(shape.direction || '').trim()
+    const directionPart = direction ? ` direction="${escapeTsxString(direction)}"` : ''
+    return `<schematicarc center={{x: ${toTsxNumber(cx)}, y: ${toTsxNumber(cy)}}} radius={${toTsxNumber(shape.radius, 1)}} startAngleDegrees={${toTsxNumber(shape.startAngle ?? shape.startAngleDegrees)}} endAngleDegrees={${toTsxNumber(shape.endAngle ?? shape.endAngleDegrees, 180)}}${directionPart} />`
+  }
+  if (shape.kind === 'schematictext') {
+    return `<schematictext schX={${toTsxNumber(shape.x ?? shape.schX)}} schY={${toTsxNumber(shape.y ?? shape.schY)}} text="${escapeTsxString(String(shape.text || ''))}" />`
+  }
+  return null
+}
+
+const symbolPortToInlineTsx = (port: any, order: number): string | null => {
+  const name = String(port.name || '').trim()
+  if (!name) return null
+  const side = String(port.side || '').trim()
+  const validSide = side === 'left' || side === 'right' || side === 'top' || side === 'bottom' ? side : 'left'
+  const direction = tscircuitPortDirectionFromEditorSide(validSide)
+  const orderValue = port.order !== undefined ? Number(port.order) : order
+  return `<port name="${escapeTsxString(name)}" direction="${direction}" side="${validSide}" order={${Number.isFinite(orderValue) ? orderValue : order}} schX={${toTsxNumber(port.schX ?? port.x)}} schY={${toTsxNumber(port.schY ?? port.y)}} />`
+}
+
+const buildCustomChipSymbolDocument = (
+  name: string,
+  props: Record<string, any>,
+  shapes: any[],
+  ports: any[]
+): SymbolDocument => {
+  const document = createSymbolDocument(name || 'CustomChipSymbol')
+  document.width = Math.max(20, Number(props.symbolWidth || 120))
+  document.height = Math.max(20, Number(props.symbolHeight || 80))
+  document.shapes = shapes
+    .map(shape => ({ ...shape }))
+    .filter(shape => typeof shape.kind === 'string') as SymbolDocument['shapes']
+  document.ports = ports
+    .map((port, index) => {
+      const portName = String(port?.name || '').trim()
+      if (!portName) return null
+      const rawSide = String(port.side || '').toLowerCase()
+      const side: SymbolPortSide =
+        rawSide === 'right' || rawSide === 'top' || rawSide === 'bottom'
+          ? rawSide
+          : 'left'
+      return {
+        id: String(port.id || `port-${index + 1}`),
+        name: portName,
+        side,
+        order: port.order !== undefined ? Number(port.order) : index,
+        schX: Number(port.schX ?? port.x ?? 0),
+        schY: Number(port.schY ?? port.y ?? 0),
+        electricalDirection: port.electricalDirection
+      }
+    })
+    .filter(Boolean) as SymbolDocument['ports']
+  return document
+}
+
+const extractSymbolBodyFromGeneratedTsx = (tsx: string): string[] => {
+  const body = tsx.match(/<symbol\b[^>]*>([\s\S]*?)<\/symbol>/)?.[1] || ''
+  return body
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+}
+
 const inferCommonNetForPin = (label: string): string | null => {
   const normalized = label.trim().toLowerCase()
   if (!normalized) return null
@@ -2177,7 +2477,7 @@ const inferCommonNetForPin = (label: string): string | null => {
 }
 
 const getAutoWireTargets = (component: PlacedComponent): Array<{ pinName: string; netName: string }> => {
-  if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'netlabel' || component.catalogId === 'public-port') {
+  if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'netlabel' || component.catalogId === 'public-port' || component.catalogId === 'powersymbol') {
     return []
   }
 
@@ -2315,7 +2615,7 @@ const validateWireSelectorsForExport = (
       return
     }
 
-    if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'public-port') {
+    if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'powersymbol' || component.catalogId === 'public-port') {
       if (endpoint.pinName !== 'port') {
         errors.push(`${filePath}: invalid net selector .${component.name} > .${endpoint.pinName}`)
       }
@@ -2340,7 +2640,7 @@ const buildNetRegistryFromComponents = (components: PlacedComponent[]): NetRegis
   const registry = new NetRegistry()
 
   components.forEach((component) => {
-    if (component.catalogId !== 'net' && component.catalogId !== 'netport') return
+    if (component.catalogId !== 'net' && component.catalogId !== 'netport' && component.catalogId !== 'powersymbol') return
     const rawName = String(component.props.netName || component.props.name || component.name || '').trim()
     if (!rawName) return
     registry.registerNet(rawName, {
@@ -2397,8 +2697,13 @@ const toAttrList = (props: Record<string, any>): string[] => {
   return attrs
 }
 
-const createComponentSnippet = (component: PlacedComponent, inSubcircuitFile: boolean, activeFilePath?: string): string => {
-  if (component.catalogId === 'netport') return ''
+const createComponentSnippet = (
+  component: PlacedComponent,
+  inSubcircuitFile: boolean,
+  activeFilePath?: string,
+  instanceConnections?: Record<string, string>
+): string => {
+  if (component.catalogId === 'netport' || component.catalogId === 'powersymbol') return ''
 
   const tagName = getComponentTagName(component)
   const normalizedProps = { ...component.props }
@@ -2409,13 +2714,6 @@ const createComponentSnippet = (component: PlacedComponent, inSubcircuitFile: bo
     delete normalizedProps.variant
     if (normalizedProps.footprint === undefined || normalizedProps.footprint === '') {
       normalizedProps.footprint = 'pushbutton'
-    }
-  }
-
-  if (component.catalogId === 'customchip') {
-    const pinCount = Math.max(2, Number(normalizedProps.pinCount || 8))
-    if (normalizedProps.footprint === undefined || normalizedProps.footprint === '') {
-      normalizedProps.footprint = pinCount === 8 ? 'soic8' : 'soic8'
     }
   }
 
@@ -2463,6 +2761,70 @@ const createComponentSnippet = (component: PlacedComponent, inSubcircuitFile: bo
   const commentX = Number.isInteger(editorX) ? String(editorX) : String(Number(editorX.toFixed(3)))
   const commentY = Number.isInteger(editorY) ? String(editorY) : String(Number(editorY.toFixed(3)))
 
+  if (component.catalogId === 'customchip') {
+    const preservedPorts = Array.isArray(normalizedProps.symbolPorts)
+      ? (normalizedProps.symbolPorts as any[]).filter(port => String(port?.name || '').trim())
+      : []
+    const preservedShapes = Array.isArray(normalizedProps.symbolShapes)
+      ? (normalizedProps.symbolShapes as any[])
+      : []
+    const hasPreservedSymbol = preservedPorts.length > 0 || preservedShapes.length > 0
+    const layout = buildCustomChipLayout({ ...normalizedProps, name }, name)
+    const exportPins = hasPreservedSymbol
+      ? preservedPorts.map((port, index) => ({
+          name: String(port.name || '').trim(),
+          side: String(port.side || 'left'),
+          order: port.order !== undefined ? Number(port.order) : index,
+          x: Number(port.schX ?? port.x ?? 0),
+          y: Number(port.schY ?? port.y ?? 0)
+        }))
+      : layout.pins
+    const footprint = normalizeCustomChipFootprintForExport(
+      String(normalizedProps.footprint || ''),
+      exportPins.length
+    )
+    const centerX = layout.width / 2
+    const centerY = layout.height / 2
+    const pinLabels = exportPins
+      .map((pin, index) => `    pin${index + 1}: "${escapeTsxString(pin.name)}"`)
+      .join(',\n')
+    const preservedSymbolLines = hasPreservedSymbol
+      ? extractSymbolBodyFromGeneratedTsx(generateSymbolTsx(buildCustomChipSymbolDocument(name, normalizedProps, preservedShapes, preservedPorts)))
+      : []
+    const fallbackPortLines = layout.pins.map((pin) => {
+          const xCoord = toTsxNumber((pin.x - centerX) / SCHEMATIC_COORD_SCALE)
+          const yCoord = toTsxNumber((centerY - pin.y) / SCHEMATIC_COORD_SCALE)
+          const direction = tscircuitPortDirectionFromEditorSide(pin.side)
+          return `<port name="${escapeTsxString(pin.name)}" direction="${direction}" side="${pin.side}" order={${pin.order}} schX={${xCoord}} schY={${yCoord}} />`
+        })
+
+    return [
+      `{/* // editorSchX={${commentX}} */}`,
+      `{/* // editorSchY={${commentY}} */}`,
+      `<chip`,
+      `  name="${name}"`,
+      footprint ? `  footprint="${escapeTsxString(footprint)}"` : '',
+      `  schX=${schXExpr}`,
+      `  schY=${schYExpr}`,
+      `  schRotation="${rotation}"`,
+      `  pinLabels={{`,
+      pinLabels,
+      `  }}`,
+      `  symbol={`,
+      `    <symbol>`,
+      ...(hasPreservedSymbol
+        ? [
+            `      {/* // editorSymbolWidth={${toTsxNumber(normalizedProps.symbolWidth, 120)}} */}`,
+            `      {/* // editorSymbolHeight={${toTsxNumber(normalizedProps.symbolHeight, 80)}} */}`
+          ]
+        : []),
+      ...(hasPreservedSymbol ? preservedSymbolLines : fallbackPortLines).map(line => `      ${line}`),
+      `    </symbol>`,
+      `  }`,
+      '/>'
+    ].filter(Boolean).join('\n')
+  }
+
   if (component.catalogId === 'public-port') {
     return [
       `<port`,
@@ -2495,6 +2857,12 @@ const createComponentSnippet = (component: PlacedComponent, inSubcircuitFile: bo
     return sheetLines.join('\n')
   }
 
+  const connectionEntries = Object.entries(instanceConnections || {})
+    .map(([port, ref]) => `${port}: "${escapeTsxString(ref)}"`)
+  if (connectionEntries.length > 0) {
+    propLines.push(`connections={{ ${connectionEntries.join(', ')} }}`)
+  }
+
   const multiline = [
     `{/* // editorSchX={${commentX}} */}`,
     `{/* // editorSchY={${commentY}} */}`,
@@ -2505,11 +2873,18 @@ const createComponentSnippet = (component: PlacedComponent, inSubcircuitFile: bo
   return multiline.join('\n')
 }
 
-const traceEndpointRef = (component: PlacedComponent | undefined, pinName: string): string | null => {
+const traceEndpointRef = (
+  component: PlacedComponent | undefined,
+  pinName: string,
+  options?: { interfacePortMode?: 'selector' | 'connection-prop' }
+): string | null => {
   if (!component) return null
   if (component.catalogId === 'public-port') {
     const cleanName = sanitizeComponentName(String(component.name || component.props.publicPortName || ''))
     if (!cleanName) return null
+    if (options?.interfacePortMode === 'connection-prop') {
+      return interfacePortConnectionRef(cleanName)
+    }
     return `.${cleanName} > .port`
   }
   const publicInstanceName = String(component.props.publicInstanceName || '').trim()
@@ -2524,6 +2899,7 @@ const traceEndpointRef = (component: PlacedComponent | undefined, pinName: strin
   // netport and legacy net anchors resolve to net.NETNAME. Net labels are visual aliases only.
   if (
     component.catalogId === 'netport' ||
+    component.catalogId === 'powersymbol' ||
     component.catalogId === 'net'
   ) {
     const rawNetName = String(
@@ -2560,7 +2936,11 @@ const isSymbolEditorPrimitiveComponent = (component: PlacedComponent): boolean =
 
 const createGraphExportArtifacts = (
   components: PlacedComponent[],
-  wires: WireConnection[]
+  wires: WireConnection[],
+  options?: {
+    interfacePortMode?: 'selector' | 'connection-prop'
+    suppressInstanceConnectionTraces?: boolean
+  }
 ): {
   netDeclarations: string[]
   traceSnippets: string[]
@@ -2593,7 +2973,7 @@ const createGraphExportArtifacts = (
       return
     }
 
-    if (component.catalogId === 'netport') {
+    if (component.catalogId === 'netport' || component.catalogId === 'powersymbol') {
       addNetDeclaration(
         String(component.props.netName || component.props.name || component.name || ''),
         component.props.role || component.props.netRole,
@@ -2614,8 +2994,12 @@ const createGraphExportArtifacts = (
   wires.forEach((wire) => {
     const fromComponent = byId.get(wire.from.componentId)
     const toComponent = byId.get(wire.to.componentId)
-    const fromRef = traceEndpointRef(fromComponent, wire.from.pinName)
-    const toRef = traceEndpointRef(toComponent, wire.to.pinName)
+    const fromRef = traceEndpointRef(fromComponent, wire.from.pinName, {
+      interfacePortMode: options?.interfacePortMode
+    })
+    const toRef = traceEndpointRef(toComponent, wire.to.pinName, {
+      interfacePortMode: options?.interfacePortMode
+    })
     if (!fromRef || !toRef) return
     if (fromRef === toRef) return
 
@@ -2623,6 +3007,14 @@ const createGraphExportArtifacts = (
     const toNetName = netRefName(toRef)
     if (fromNetName) addNetDeclaration(fromNetName, fromComponent?.props.role || fromComponent?.props.netRole, fromComponent?.props.scope)
     if (toNetName) addNetDeclaration(toNetName, toComponent?.props.role || toComponent?.props.netRole, toComponent?.props.scope)
+
+    const instanceConnectionWire =
+      options?.suppressInstanceConnectionTraces === true &&
+      (
+        ((fromComponent?.catalogId === 'subcircuit-instance' || fromComponent?.catalogId === 'sheet-instance') && !!toNetName) ||
+        ((toComponent?.catalogId === 'subcircuit-instance' || toComponent?.catalogId === 'sheet-instance') && !!fromNetName)
+      )
+    if (instanceConnectionWire) return
 
     exportGraph.nodes.push({
       kind: 'trace',
@@ -2661,7 +3053,13 @@ const createGraphExportArtifacts = (
       }))
   }
   const netDeclarations = compileExportGraphToTSXNodes(netGraph)
-  compileExportGraphToTSXNodes(exportGraph).forEach(snippet => traceSet.add(snippet))
+  exportGraph.nodes.forEach((node) => {
+    if (node.kind === 'trace') {
+      traceSet.add(formatTraceSnippet(node.from, node.to))
+      return
+    }
+    compileExportGraphToTSXNodes({ nodes: [node] }).forEach(snippet => traceSet.add(snippet))
+  })
 
   return {
     netDeclarations,
@@ -2670,23 +3068,211 @@ const createGraphExportArtifacts = (
   }
 }
 
+const createInstanceConnectionMap = (
+  components: PlacedComponent[],
+  wires: WireConnection[]
+): Map<string, Record<string, string>> => {
+  const byId = new Map(components.map(component => [component.id, component]))
+  const connections = new Map<string, Record<string, string>>()
+
+  const addConnection = (instance: PlacedComponent | undefined, portName: string, netRef: string | null) => {
+    if (!instance || !netRef) return
+    if (instance.catalogId !== 'subcircuit-instance' && instance.catalogId !== 'sheet-instance') return
+    const cleanPort = sanitizeComponentName(portName)
+    if (!cleanPort) return
+    const existing = connections.get(instance.id) || {}
+    existing[cleanPort] = netRef
+    connections.set(instance.id, existing)
+  }
+
+  wires.forEach((wire) => {
+    const fromComponent = byId.get(wire.from.componentId)
+    const toComponent = byId.get(wire.to.componentId)
+    const fromRef = traceEndpointRef(fromComponent, wire.from.pinName)
+    const toRef = traceEndpointRef(toComponent, wire.to.pinName)
+    const fromNet = fromRef ? netRefName(fromRef) : null
+    const toNet = toRef ? netRefName(toRef) : null
+
+    if (fromComponent?.catalogId === 'subcircuit-instance' || fromComponent?.catalogId === 'sheet-instance') {
+      addConnection(fromComponent, wire.from.pinName, toNet ? `net.${toNet}` : null)
+    }
+    if (toComponent?.catalogId === 'subcircuit-instance' || toComponent?.catalogId === 'sheet-instance') {
+      addConnection(toComponent, wire.to.pinName, fromNet ? `net.${fromNet}` : null)
+    }
+  })
+
+  return connections
+}
+
+const buildCanonicalCircuitJsonExport = (
+  filePath: string,
+  components: PlacedComponent[],
+  wires: WireConnection[]
+): CircuitJsonExportDocument => {
+  const byId = new Map(components.map(component => [component.id, component]))
+  const graphArtifacts = createGraphExportArtifacts(components, wires, {
+    interfacePortMode: isSchematicFilePath(filePath) ? 'selector' : 'connection-prop'
+  })
+  const nets = graphArtifacts.netDeclarations
+    .map((line) => {
+      const name = line.match(/name="([^"]+)"/)?.[1] || ''
+      if (!name) return null
+      return {
+        kind: 'net' as const,
+        id: `net_${name}`,
+        name,
+        role: line.match(/role="([^"]+)"/)?.[1],
+        scope: line.match(/scope="([^"]+)"/)?.[1]
+      }
+    })
+    .filter(Boolean) as CircuitJsonExportDocument['nets']
+
+  const traces = wires
+    .map((wire) => {
+      const fromComponent = byId.get(wire.from.componentId)
+      const toComponent = byId.get(wire.to.componentId)
+      const toSelector = (component: PlacedComponent | undefined, pinName: string): CircuitJsonSelector | null => {
+        if (!component) return null
+        if (component.catalogId === 'public-port') return { kind: 'interface-port', port: String(component.props.publicPortName || component.name || pinName) }
+        const ref = traceEndpointRef(component, pinName)
+        const netName = ref ? netRefName(ref) : null
+        if (netName) return { kind: 'net', net: netName }
+        return { kind: 'component-port', component: String(component.name || component.props.name || ''), port: pinName }
+      }
+      const from = toSelector(fromComponent, wire.from.pinName)
+      const to = toSelector(toComponent, wire.to.pinName)
+      return from && to ? { kind: 'trace' as const, from, to } : null
+    })
+    .filter(Boolean) as CircuitJsonExportDocument['traces']
+
+  const interfacePorts = components
+    .filter(component => component.catalogId === 'public-port')
+    .map(component => ({
+      kind: 'interface-port' as const,
+      id: component.id,
+      name: String(component.props.publicPortName || component.name || '').trim()
+    }))
+    .filter(port => port.name)
+
+  return {
+    schema: 'simple-svg-circuit-json/v1',
+    components: components
+      .filter(component => component.catalogId === 'customchip')
+      .map(component => ({
+        kind: 'custom-chip' as const,
+        id: component.id,
+        name: String(component.props.name || component.name || '').trim(),
+        ports: buildCustomChipLayout(component.props, component.name).pins.map(pin => ({
+          name: pin.name,
+          side: pin.side,
+          order: pin.order
+        }))
+      })),
+    interfacePorts,
+    subcircuits: isSchematicFilePath(filePath)
+      ? []
+      : [{
+          kind: 'subcircuit',
+          name: filePath.replace('subcircuits/', '').replace('.tsx', ''),
+          ports: interfacePorts
+        }],
+    nets,
+    traces
+  }
+}
+
+const circuitJsonSelectorToTraceRef = (
+  selector: CircuitJsonSelector,
+  options?: { interfacePortMode?: 'selector' | 'connection-prop' }
+): string | null => {
+  if (selector.kind === 'net') return `net.${canonicalizeNetName(selector.net)}`
+  if (selector.kind === 'component-port') {
+    const component = sanitizeComponentName(selector.component)
+    const port = sanitizeComponentName(selector.port)
+    return component && port ? `.${component} > .${port}` : null
+  }
+  const port = sanitizeComponentName(selector.port)
+  if (!port) return null
+  return options?.interfacePortMode === 'connection-prop'
+    ? interfacePortConnectionRef(port)
+    : `.${port} > .port`
+}
+
+const serializeCircuitJsonNetsToTSX = (document: CircuitJsonExportDocument): string[] => {
+  return document.nets
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((net) => {
+      const role = String(net.role || '').trim()
+      const scope = String(net.scope || '').trim()
+      const roleAttr = role ? ` role="${escapeTsxString(role)}"` : ''
+      const scopeAttr = scope ? ` scope="${escapeTsxString(scope)}"` : ''
+      return `<net name="${escapeTsxString(net.name)}"${roleAttr}${scopeAttr} />`
+    })
+}
+
+const serializeCircuitJsonTracesToTSX = (
+  document: CircuitJsonExportDocument,
+  options?: {
+    interfacePortMode?: 'selector' | 'connection-prop'
+    suppressComponentNetTracesFor?: Set<string>
+  }
+): string[] => {
+  const traceSet = new Set<string>()
+  document.traces.forEach((trace) => {
+    const fromRef = circuitJsonSelectorToTraceRef(trace.from, {
+      interfacePortMode: options?.interfacePortMode
+    })
+    const toRef = circuitJsonSelectorToTraceRef(trace.to, {
+      interfacePortMode: options?.interfacePortMode
+    })
+    if (!fromRef || !toRef || fromRef === toRef) return
+
+    const fromSuppressedInstance = trace.from.kind === 'component-port' && options?.suppressComponentNetTracesFor?.has(trace.from.component)
+    const toSuppressedInstance = trace.to.kind === 'component-port' && options?.suppressComponentNetTracesFor?.has(trace.to.component)
+    const fromNet = trace.from.kind === 'net'
+    const toNet = trace.to.kind === 'net'
+    if ((fromSuppressedInstance && toNet) || (toSuppressedInstance && fromNet)) return
+
+    traceSet.add(formatTraceSnippet(fromRef, toRef))
+  })
+  return [...traceSet].sort((a, b) => a.localeCompare(b))
+}
+
 const generateFileTSX = (filePath: string, components: PlacedComponent[], wires: WireConnection[]): string => {
   const isSchematicFile = isSchematicFilePath(filePath)
   const inSubcircuit = !isSchematicFile
   const lines: string[] = []
+  const circuitJson = buildCanonicalCircuitJsonExport(filePath, components, wires)
+  const instanceConnections = createInstanceConnectionMap(components, wires)
 
   const renderedComponents = components
-    .filter(component => component.catalogId !== 'net' && component.catalogId !== 'netport' && component.catalogId !== 'netlabel')
-    .map(component => createComponentSnippet(component, inSubcircuit, filePath))
+    .filter(component => component.catalogId !== 'net' && component.catalogId !== 'netport' && component.catalogId !== 'netlabel' && component.catalogId !== 'powersymbol')
+    .map(component => createComponentSnippet(component, inSubcircuit, filePath, instanceConnections.get(component.id)))
     .filter(Boolean)
     .map(line => line.split('\n').map(inner => `    ${inner}`).join('\n'))
 
-  const graphArtifacts = createGraphExportArtifacts(components, wires)
-  const renderedNets = graphArtifacts.netDeclarations.map(line => `    ${line}`)
-  const renderedWires = graphArtifacts.traceSnippets.map(line => `    ${line}`)
+  const visualArtifacts = createGraphExportArtifacts(components, wires, {
+    interfacePortMode: inSubcircuit ? 'connection-prop' : 'selector',
+    suppressInstanceConnectionTraces: isSchematicFile
+  })
+  const instanceNames = new Set(
+    components
+      .filter(component => component.catalogId === 'subcircuit-instance' || component.catalogId === 'sheet-instance')
+      .map(component => sanitizeComponentName(String(component.name || component.props.name || '')))
+      .filter(Boolean)
+  )
+  const renderedNets = serializeCircuitJsonNetsToTSX(circuitJson).map(line => `    ${line}`)
+  const renderedWires = [
+    ...visualArtifacts.traceSnippets.filter(line => line.startsWith('<netlabel')),
+    ...serializeCircuitJsonTracesToTSX(circuitJson, {
+      interfacePortMode: inSubcircuit ? 'connection-prop' : 'selector',
+      suppressComponentNetTracesFor: isSchematicFile ? instanceNames : undefined
+    })
+  ].map(line => `    ${line}`)
 
   lines.push(
-    ...graphArtifacts.netComments,
+    ...visualArtifacts.netComments,
     ...renderedNets,
     ...renderedComponents,
     ...renderedWires
@@ -2742,7 +3328,7 @@ const generateFileTSX = (filePath: string, components: PlacedComponent[], wires:
   ))
   const portsConst = `export const ports = [${publicPorts.map(port => `"${port}"`).join(', ')}] as const\n\n`
 
-  return `${portsConst}export function ${subcircuitName}(props: { name: string; schX?: number; schY?: number }) {\n  const x = props.schX ?? 0\n  const y = props.schY ?? 0\n\n  return (\n    <subcircuit name={props.name}>\n${body}\n    </subcircuit>\n  )\n}\n`
+  return `${portsConst}export function ${subcircuitName}(props: { name: string; schX?: number; schY?: number; connections?: Partial<Record<typeof ports[number], string>> }) {\n  const x = props.schX ?? 0\n  const y = props.schY ?? 0\n\n  return (\n    <subcircuit name={props.name}>\n${body}\n    </subcircuit>\n  )\n}\n`
 }
 
 const generateFlatMainTSX = (fsMap: FSMap, rootPath = SCHEMATIC_MAIN_PATH): string => {
@@ -2933,7 +3519,7 @@ const generateFlatMainTSX = (fsMap: FSMap, rootPath = SCHEMATIC_MAIN_PATH): stri
   expandFile(effectiveRootPath, 0, 0, '')
 
   const renderedComponents = flatComponents
-    .filter(component => component.catalogId !== 'net' && component.catalogId !== 'netport')
+    .filter(component => component.catalogId !== 'net' && component.catalogId !== 'netport' && component.catalogId !== 'powersymbol')
     .filter(component => !isSymbolEditorPrimitiveComponent(component))
     .map(component => createComponentSnippet(component, false, effectiveRootPath))
     .filter(Boolean)
@@ -3333,7 +3919,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   }),
 
   addPlacedComponent: (component) => set((state) => {
-    const placedComponents = [...state.placedComponents, component]
+    const placedComponents = normalizeNetMarkerComponents([...state.placedComponents, component])
     const persisted = buildPersistedCanvasState(state, { placedComponents })
     saveWorkspacesToStorage(persisted.workspaces, state.activeWorkspaceId)
     return {
@@ -3344,7 +3930,8 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   }),
 
   updatePlacedComponent: (id, updates) => set((state) => {
-    const placedComponents = state.placedComponents.map((component) => {
+    const originalComponent = state.placedComponents.find(component => component.id === id)
+    let placedComponents = state.placedComponents.map((component) => {
       if (component.id !== id) return component
 
       const mergedProps = updates.props
@@ -3357,6 +3944,77 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         props: mergedProps
       }
     })
+    placedComponents = normalizeNetMarkerComponents(placedComponents)
+    const powerSymbolComponent = placedComponents.find(component => component.id === id)
+    if (
+      isPowerNetMarker(powerSymbolComponent)
+    ) {
+      const canonicalName = canonicalizeNetName(String(
+        updates.props?.netName ||
+        updates.props?.name ||
+        updates.name ||
+        powerSymbolComponent.props.netName ||
+        powerSymbolComponent.props.name ||
+        powerSymbolComponent.name ||
+        ''
+      ))
+      const previousName = canonicalizeNetName(String(
+        originalComponent?.props.netName ||
+        originalComponent?.props.name ||
+        originalComponent?.name ||
+        ''
+      ))
+      const role = inferNetRole(canonicalName)
+      const groupId = String(powerSymbolComponent.props.powerSymbolId || '').trim()
+
+      placedComponents = placedComponents.map((component) => {
+        const samePowerGroup = groupId
+          ? component.props.powerSymbolId === groupId
+          : (
+              component.id === id ||
+              (
+                (component.props.isPowerSymbolNet === true || component.props.isPowerSymbolLabel === true) &&
+                canonicalizeNetName(String(component.props.name || component.props.net || component.props.netName || component.name || '')) === previousName
+              )
+            )
+        if (!samePowerGroup) return component
+
+        if (component.catalogId === 'netlabel') {
+          return {
+            ...component,
+            name: `netlabel-${canonicalName}`,
+            props: {
+              ...component.props,
+              net: canonicalName,
+              role,
+              netRole: role,
+              powerSymbolId: groupId || component.props.powerSymbolId
+            }
+          }
+        }
+
+        if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'powersymbol') {
+          return {
+            ...component,
+            catalogId: component.catalogId === 'powersymbol' ? 'netport' : component.catalogId,
+            name: canonicalName,
+            props: {
+              ...component.props,
+              name: canonicalName,
+              netName: canonicalName,
+              role,
+              netRole: role,
+              variant: component.catalogId === 'net' ? component.props.variant : 'power',
+              isPowerSymbol: component.catalogId === 'net' ? component.props.isPowerSymbol : true,
+              powerSymbolId: groupId || component.props.powerSymbolId
+            }
+          }
+        }
+
+        return component
+      })
+      placedComponents = normalizeNetMarkerComponents(placedComponents)
+    }
     const wires = clearWireRoutes(state.wires, new Set([id]))
 
     const updatedComp = placedComponents.find(c => c.id === id)
@@ -4060,6 +4718,10 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     )
 
     if (isCanvasEditableFilePath(state.activeFilePath)) {
+      const activeSelectorErrors = validateWireSelectorsForExport(state.activeFilePath, state.placedComponents, state.wires)
+      if (activeSelectorErrors.length > 0) {
+        throw new Error(`Invalid trace selector(s) found before export:\n${activeSelectorErrors.join('\n')}`)
+      }
       syncedFiles[state.activeFilePath] = generateFileTSX(state.activeFilePath, state.placedComponents, state.wires)
     }
 
@@ -4309,6 +4971,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
     const state = get()
     const layoutTargets = state.placedComponents.filter(c => (
       c.catalogId !== 'netport'
+      && c.catalogId !== 'powersymbol'
       && c.catalogId !== 'public-port'
       && c.catalogId !== 'net'
       && !c.props.layoutLocked
@@ -4943,6 +5606,11 @@ export const minimalImportExportTestUtils = {
     components: PlacedComponent[],
     wires: WireConnection[]
   ) => generateFileTSX(filePath, components, wires),
+  buildCanonicalCircuitJson: (
+    filePath: string,
+    components: PlacedComponent[],
+    wires: WireConnection[]
+  ) => buildCanonicalCircuitJsonExport(filePath, components, wires),
   normalizeImportedTSXContent,
   detectFileKind
 }

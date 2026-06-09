@@ -15,6 +15,10 @@ import {
 } from '../types/project'
 import { detectFileKind, getFolderForDetectedFileKind, inferDetectedFileKind } from './fileClassification'
 import { importSymbolTsxToDocument } from './symbolDocument'
+import {
+  incrementBuildWorkspaceComponentRegistryCalls,
+  incrementBuildWorkspaceSymbolRegistryCalls
+} from './devInstrumentation'
 
 export const DEFAULT_SYMBOLS_FOLDER = `
 export const ResistorSymbol = () => (
@@ -371,6 +375,7 @@ export const buildSymbolComponentRegistry = (fsMap: FSMap): SubcircuitRegistry =
 const getPathBaseName = (path: string): string => path.split('/').pop()?.replace(/\.(tsx|ts)$/i, '') || path
 
 export const buildWorkspaceSymbolRegistry = (fsMap: FSMap): WorkspaceSymbolRegistry => {
+  incrementBuildWorkspaceSymbolRegistryCalls()
   const out: WorkspaceSymbolRegistry = {}
 
   extractAllSymbols(fsMap).forEach((symbol) => {
@@ -435,6 +440,7 @@ const inferSymbolRefForComponent = (
 }
 
 export const buildWorkspaceComponentRegistry = (fsMap: FSMap): WorkspaceComponentRegistry => {
+  incrementBuildWorkspaceComponentRegistryCalls()
   const symbolRegistry = buildWorkspaceSymbolRegistry(fsMap)
   const out: WorkspaceComponentRegistry = {}
 

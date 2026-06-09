@@ -140,7 +140,7 @@ const getNodeSize = (component: PlacedComponent): { width: number; height: numbe
 }
 
 const getLayoutPins = (component: PlacedComponent): Array<{ name: string; side: ElkPortSide }> => {
-  if (component.catalogId === 'net' || component.catalogId === 'netport') {
+  if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'powersymbol') {
     return [{ name: 'port', side: component.catalogId === 'net' ? 'EAST' : 'WEST' }]
   }
 
