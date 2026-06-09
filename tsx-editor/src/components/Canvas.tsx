@@ -30,6 +30,34 @@ const PIN_HIT_RADIUS = 14
 const PIN_NEAR_THRESHOLD = 18
 const MIN_PORT_GAP = 14
 
+const canonicalizeNetName = (value: string): string => String(value || '').trim().toUpperCase()
+
+const getDisplayNetName = (component: PlacedComponent): string => {
+  return String(
+    component.props.netName
+    || component.props.net
+    || component.props.name
+    || component.name
+    || ''
+  ).trim()
+}
+
+const inferPowerSymbolRole = (netName: string): 'ground' | 'power' => {
+  return /^(GND|GROUND|AGND|DGND|PGND|VSS|0V)$/i.test(netName) ? 'ground' : 'power'
+}
+
+const isPowerNetport = (component: PlacedComponent): boolean => {
+  return (
+    component.catalogId === 'netport'
+    && (
+      component.props.variant === 'power'
+      || component.props.isPowerSymbol === true
+    )
+  )
+}
+
+const isInterfacePortComponent = (component: PlacedComponent): boolean => component.catalogId === 'public-port'
+
 export const Canvas: React.FC = () => {
   type LocalTransform = {
     translateX: number
@@ -404,10 +432,13 @@ export const Canvas: React.FC = () => {
     }
 
     if (component.catalogId === 'netport') {
+      if (isPowerNetport(component)) {
+        return { width: 58, height: 24 }
+      }
       return { width: 72, height: 22 }
     }
-    if (component.catalogId === 'public-port') {
-      return { width: 18, height: 18 }
+    if (isInterfacePortComponent(component)) {
+      return { width: 76, height: 24 }
     }
     if (component.catalogId === 'subcircuit-instance') {
       const portCount = ((component.props.ports as string[] | undefined) || []).length
@@ -580,11 +611,11 @@ export const Canvas: React.FC = () => {
     }
 
     if (component.catalogId === 'netport') {
-      return [{ name: 'port', x: 0, y: 11 }]
+      return [{ name: 'port', x: 0, y: isPowerNetport(component) ? 12 : 11 }]
     }
 
-    if (component.catalogId === 'public-port') {
-      return [{ name: 'port', x: 9, y: 9 }]
+    if (isInterfacePortComponent(component)) {
+      return [{ name: 'port', x: 0, y: 12 }]
     }
 
     if (component.catalogId === 'subcircuit-instance' || component.catalogId === 'sheet-instance') {
@@ -911,6 +942,54 @@ export const Canvas: React.FC = () => {
 
     const catalogItem = getCatalogItem(catalogItemId)
     if (!catalogItem) return
+
+    if (catalogItemId === 'powersymbol') {
+      const netName = canonicalizeNetName(String(catalogItem.metadata.defaultProps.net || 'GND'))
+      const role = inferPowerSymbolRole(netName)
+      const scope = 'global'
+      const timestamp = Date.now()
+      const powerSymbolId = `power-${netName}-${timestamp}`
+
+      const powerSymbolComponentId = `netport-power-${netName}-${timestamp}`
+      addPlacedComponent({
+        id: powerSymbolComponentId,
+        catalogId: 'netport',
+        name: netName,
+        props: {
+          name: netName,
+          netName,
+          role,
+          scope,
+          netRole: role,
+          variant: 'power',
+          powerSymbolId,
+          schX: x,
+          schY: y,
+          schRotation: '0deg'
+        },
+        tsxSnippet: ''
+      })
+
+      addPlacedComponent({
+        id: `netlabel-power-${netName}-${timestamp}`,
+        catalogId: 'netlabel',
+        name: `netlabel-${netName}`,
+        props: {
+          net: netName,
+          role,
+          netRole: role,
+          scope,
+          isPowerSymbolLabel: true,
+          powerSymbolId,
+          schX: x + 18,
+          schY: y,
+          schRotation: '0deg'
+        },
+        tsxSnippet: ''
+      })
+      setSelectedComponents([powerSymbolComponentId])
+      return
+    }
 
     // Generate unique name
     const baseName = catalogItem.metadata.defaultProps.name || 'COMP'
@@ -1684,24 +1763,30 @@ export const Canvas: React.FC = () => {
             const isSheetInstance = component.catalogId === 'sheet-instance'
             const isCustomChip = component.catalogId === 'customchip'
             const useCustomSymbolRenderer = isCustomSymbolComponent(component)
-            const useCustomChipRenderer = isCustomChip
+            const useCustomChipRenderer = isCustomChip && !useCustomSymbolRenderer
             const isNetPort = component.catalogId === 'netport'
-            const isPublicPort = component.catalogId === 'public-port'
+            const isPowerSymbol = isPowerNetport(component)
+            const isPowerSymbolComponent = false
+            const isPublicPort = isInterfacePortComponent(component)
             const isNet = component.catalogId === 'net'
             const isNetLabel = component.catalogId === 'netlabel'
-            const labelNetName = String(component.props.net || component.props.netName || '').trim()
+            const labelNetName = getDisplayNetName(component)
+            const isInternalNet = isNet
+            const isInternalNetPort = isNetPort && component.props.internalHelper === true
+            const isPowerSymbolLabel = isNetLabel && component.props.isPowerSymbolLabel === true
             const isHelperNetLabel = isNetLabel && (
               component.props.internalHelper === true
+              || isPowerSymbolLabel
               || !labelNetName
               || /^netlabel-\d+$/i.test(String(component.name || ''))
             )
 
             // Internal helper nodes must never render or become selectable.
-            if (isHelperNetLabel) {
+            if (isInternalNet || isInternalNetPort || isHelperNetLabel) {
               return null
             }
 
-            if (!isSubcircuit && !isSheetInstance && !useCustomSymbolRenderer && !useCustomChipRenderer && !isNetPort && !isPublicPort && !isNetLabel && !getCatalogItem(component.catalogId)) {
+            if (!isSubcircuit && !isSheetInstance && !useCustomSymbolRenderer && !useCustomChipRenderer && !isNetPort && !isPowerSymbolComponent && !isPublicPort && !isNetLabel && !isNet && !getCatalogItem(component.catalogId)) {
               return null
             }
             
@@ -1714,10 +1799,14 @@ export const Canvas: React.FC = () => {
                   top: component.props.schY || 0,
                   width,
                   height,
-                  background: isNetPort
-                    ? 'rgba(156, 39, 176, 0.15)'
+                  background: isPowerSymbolComponent
+                    ? 'rgba(37, 99, 235, 0.12)'
+                    : isNetPort
+                    ? isPowerSymbol
+                      ? 'rgba(37, 99, 235, 0.12)'
+                      : 'rgba(156, 39, 176, 0.15)'
                     : isPublicPort
-                    ? 'rgba(255, 193, 7, 0.18)'
+                    ? 'rgba(234, 179, 8, 0.10)'
                     : isNetLabel
                     ? 'transparent'
                     : isSheetInstance
@@ -1729,10 +1818,14 @@ export const Canvas: React.FC = () => {
                     : 'transparent',
                   border: isSelected
                     ? '2px solid #007acc'
+                    : isPowerSymbolComponent
+                    ? '1px solid rgba(96, 165, 250, 0.85)'
                     : isNetPort
-                    ? '1px dashed rgba(156, 39, 176, 0.7)'
+                    ? isPowerSymbol
+                      ? '1px solid rgba(96, 165, 250, 0.85)'
+                      : '1px dashed rgba(156, 39, 176, 0.7)'
                     : isPublicPort
-                    ? '1px solid rgba(255, 193, 7, 0.9)'
+                    ? 'none'
                     : isNetLabel
                     ? 'none'
                     : isNet
@@ -1746,7 +1839,7 @@ export const Canvas: React.FC = () => {
                     : '1px solid #3e3e3e',
                   cursor: cursorNearPin?.componentId === component.id ? 'crosshair' : 'move',
                   boxShadow: isSelected ? '0 0 0 2px rgba(0, 122, 204, 0.3)' : 'none',
-                  borderRadius: isSubcircuit || isSheetInstance || isNetPort ? '4px' : isPublicPort ? '999px' : '0'
+                  borderRadius: isSubcircuit || isSheetInstance || isNetPort || isPublicPort ? '4px' : '0'
                 }}
                 onMouseDown={(e) => handleComponentMouseDown(e, component.id)}
                 onDoubleClick={() => {
@@ -1775,6 +1868,8 @@ export const Canvas: React.FC = () => {
                   fontSize: 11,
                   color: isSelected
                     ? '#007acc'
+                    : isPowerSymbolComponent || isPowerSymbol
+                    ? '#93c5fd'
                     : isNetPort
                     ? '#ce93d8'
                     : isPublicPort
@@ -1789,9 +1884,9 @@ export const Canvas: React.FC = () => {
                   fontWeight: 500,
                   pointerEvents: 'none'
                 }}>
-                  {!isNet && !isPublicPort && !isNetLabel && (
+                  {!isNet && !isPublicPort && !isNetLabel && !isNetPort && !isPowerSymbol && !isPowerSymbolComponent && (
                     <>
-                  {isSheetInstance ? '🗂 ' : isSubcircuit ? '📦 ' : isNetPort ? '🔌 ' : ''}{component.name}
+                  {isSheetInstance ? '🗂 ' : isSubcircuit ? '📦 ' : ''}{component.name}
                   {component.props.resistance && ` (${component.props.resistance})`}
                   {component.props.capacitance && ` (${component.props.capacitance})`}
                     </>
@@ -1814,7 +1909,23 @@ export const Canvas: React.FC = () => {
                     border: `1px solid ${isSelected ? '#007acc' : 'rgba(139,195,74,0.5)'}`,
                     background: 'rgba(20, 30, 20, 0.55)'
                   }}>
-                    {String(component.props.net || component.props.netName || component.name || '').trim() || 'NET'}
+                    {getDisplayNetName(component) || 'NET'}
+                  </div>
+                )}
+
+                {isPowerSymbolComponent && (
+                  <div style={{
+                    position: 'absolute',
+                    top: '50%',
+                    left: 8,
+                    transform: 'translateY(-50%)',
+                    fontSize: 11,
+                    color: '#bfdbfe',
+                    fontWeight: 800,
+                    pointerEvents: 'none',
+                    whiteSpace: 'nowrap'
+                  }}>
+                    {getDisplayNetName(component)}
                   </div>
                 )}
 
@@ -1860,28 +1971,45 @@ export const Canvas: React.FC = () => {
                     left: 8,
                     transform: 'translateY(-50%)',
                     fontSize: 11,
-                    color: '#ce93d8',
-                    fontWeight: 600,
+                    color: isPowerSymbol ? '#bfdbfe' : '#ce93d8',
+                    fontWeight: isPowerSymbol ? 800 : 600,
                     pointerEvents: 'none'
                   }}>
-                    net.{component.props.netName || component.name}
+                    {getDisplayNetName(component) || 'NET'}
                   </div>
                 )}
 
                 {isPublicPort && (
                   <div
                     style={{
+                      position: 'relative',
                       width: baseSize.width,
                       height: baseSize.height,
-                      borderRadius: '999px',
-                      background: 'rgba(255, 193, 7, 0.28)',
-                      border: '2px solid rgba(255, 193, 7, 0.95)',
-                      boxSizing: 'border-box'
+                      boxSizing: 'border-box',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      color: isSelected ? '#007acc' : '#facc15',
+                      fontSize: 11,
+                      fontWeight: 800,
+                      whiteSpace: 'nowrap',
+                      pointerEvents: 'none'
                     }}
-                  />
+                  >
+                    <div
+                      style={{
+                        width: 0,
+                        height: 0,
+                        borderTop: '6px solid transparent',
+                        borderBottom: '6px solid transparent',
+                        borderLeft: `11px solid ${isSelected ? '#007acc' : '#facc15'}`
+                      }}
+                    />
+                    <span>{String(component.props.publicPortName || component.name || 'PORT').trim()}</span>
+                  </div>
                 )}
 
-                {!isSubcircuit && !isSheetInstance && !useCustomSymbolRenderer && !isNetPort && !isPublicPort && !isNetLabel && (
+                {!isSubcircuit && !isSheetInstance && !useCustomSymbolRenderer && !isNetPort && !isPowerSymbolComponent && !isPublicPort && !isNetLabel && (
                   !useCustomChipRenderer && (
                   <div
                     style={{
@@ -1924,7 +2052,7 @@ export const Canvas: React.FC = () => {
                     overflow: 'hidden',
                     textOverflow: 'ellipsis'
                   }}>
-                    {component.props.name || component.name}
+                    {getDisplayNetName(component) || 'NET'}
                   </div>
                 )}
 
@@ -1970,10 +2098,10 @@ export const Canvas: React.FC = () => {
                       onClick={(e) => handlePinClick(e, component.id, pin.name)}
                       onDoubleClick={(e) => {
                         e.stopPropagation()
-                        if (component.catalogId === 'netport' || component.catalogId === 'public-port') return
+                        if (component.catalogId === 'netport' || isInterfacePortComponent(component)) return
                         disconnectPin(component.id, pin.name)
                       }}
-                      title={component.catalogId === 'netport' || component.catalogId === 'public-port'
+                      title={component.catalogId === 'netport' || isInterfacePortComponent(component)
                         ? `${component.name}.${pin.name}`
                         : `${component.name}.${pin.name} — double-click to disconnect`}
                     />

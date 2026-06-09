@@ -144,12 +144,12 @@ export const COMPONENT_SCHEMATICS: Record<string, ComponentSchematic> = {
     symbol: 'netport'
   },
   'public-port': {
-    width: 18,
-    height: 18,
+    width: 76,
+    height: 24,
     pins: [
-      { name: 'port', x: 9, y: 9, side: 'left' }
+      { name: 'port', x: 0, y: 12, side: 'left' }
     ],
-    symbol: 'public-port'
+    symbol: 'interface-port'
   },
   net: {
     width: 64,

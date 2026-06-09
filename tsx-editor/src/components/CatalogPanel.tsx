@@ -37,7 +37,7 @@ export const CatalogPanel: React.FC<CatalogPanelProps> = ({ onDragStart, embedde
     'resistor', 'capacitor', 'inductor', 'diode', 'led', 'transistor',
     'chip', 'customchip', 'switch', 'pushbutton', 'pinheader', 'testpoint', 'voltageprobe', 'voltagesource'
   ])
-  const connectivityToolIds = new Set(['trace', 'netlabel'])
+  const connectivityToolIds = new Set(['trace', 'netlabel', 'powersymbol'])
   const advancedIds = new Set(['net', 'jumper', 'solderjumper', ...primitiveIds])
 
   const subcircuits = extractAllSubcircuits(fsMap).map(subcircuit => ({
@@ -167,6 +167,7 @@ export const CatalogPanel: React.FC<CatalogPanelProps> = ({ onDragStart, embedde
   const getDisplayLabel = (item: CatalogItem): string => {
     if (item.metadata.id === 'trace') return 'Wire Tool'
     if (item.metadata.id === 'netlabel') return 'Net Label Tool'
+    if (item.metadata.id === 'powersymbol') return 'Power Symbol Tool'
     if (item.metadata.id === 'net') return 'Named Net (Advanced)'
     if (item.metadata.id === 'jumper') return 'Physical Jumper Component'
     if (item.metadata.id === 'solderjumper') return 'PCB Solder Jumper Component'

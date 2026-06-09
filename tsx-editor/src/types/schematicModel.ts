@@ -40,6 +40,28 @@ export type PortNode = {
   signalKind?: SignalKind
 }
 
+export type ComponentPortRef = {
+  kind: 'component-port'
+  componentId: string
+  pinName: string
+  direction?: PinDirection
+  signalKind?: SignalKind
+}
+
+export type InterfacePortRef = {
+  kind: 'interface-port'
+  id: PortId
+  interfaceId: InterfaceId
+  name: string
+  direction?: PortDirection
+  signalKind?: SignalKind
+  internalComponentId?: string
+  internalPinName?: string
+  externalNetId?: NetId
+}
+
+export type PortRef = ComponentPortRef | InterfacePortRef
+
 export type JunctionNode = {
   kind: 'junction'
   id: NodeId

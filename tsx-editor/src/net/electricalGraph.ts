@@ -1,12 +1,7 @@
 import { PlacedComponent, WireConnection } from '../types/catalog'
 import { getPinConfig } from '../types/schematic'
 import { ElectricalGraphModel, Junction, Net, PinRef, Point, Port, WireSegment } from '../types/electricalGraph'
-
-const EPSILON = 0.25
-
-const approxEqual = (a: number, b: number): boolean => Math.abs(a - b) <= EPSILON
-
-const pointsEqual = (a: Point, b: Point): boolean => approxEqual(a.x, b.x) && approxEqual(a.y, b.y)
+import { solveJunctionGraph } from './junctionGraph'
 
 const canonicalPointKey = (p: Point): string => `${Math.round(p.x * 100) / 100},${Math.round(p.y * 100) / 100}`
 
@@ -74,8 +69,12 @@ const parsePortDirection = (value: unknown): Port['direction'] => {
 }
 
 const getComponentBaseSize = (component: PlacedComponent): { width: number; height: number } => {
-  if (component.catalogId === 'netport') return { width: 72, height: 22 }
-  if (component.catalogId === 'public-port') return { width: 18, height: 18 }
+  if (component.catalogId === 'netport') {
+    const isPower = component.props.variant === 'power' || component.props.isPowerSymbol === true
+    return isPower ? { width: 58, height: 24 } : { width: 72, height: 22 }
+  }
+  if (component.catalogId === 'powersymbol') return { width: 58, height: 24 }
+  if (component.catalogId === 'public-port') return { width: 76, height: 24 }
   if (component.catalogId === 'subcircuit-instance') {
     const portCount = ((component.props.ports as string[] | undefined) || []).length
     const rows = Math.max(1, Math.ceil(portCount / 2))
@@ -115,8 +114,12 @@ const rotatePoint = (x: number, y: number, width: number, height: number, rotati
 }
 
 const getPinOffset = (component: PlacedComponent, pinName: string): Point => {
-  if (component.catalogId === 'netport') return { x: 0, y: 11 }
-  if (component.catalogId === 'public-port') return { x: 9, y: 9 }
+  if (component.catalogId === 'netport') {
+    const isPower = component.props.variant === 'power' || component.props.isPowerSymbol === true
+    return { x: 0, y: isPower ? 12 : 11 }
+  }
+  if (component.catalogId === 'powersymbol') return { x: 0, y: 12 }
+  if (component.catalogId === 'public-port') return { x: 0, y: 12 }
 
   if (component.catalogId === 'subcircuit-instance' || component.catalogId === 'sheet-instance') {
     const ports = (component.props.ports as string[] | undefined) || []
@@ -171,23 +174,6 @@ const getEndpointPoint = (component: PlacedComponent, pinName: string): Point =>
   }
 }
 
-const isPointOnSegment = (point: Point, segment: { from: Point; to: Point }): boolean => {
-  const { from, to } = segment
-  const cross = (point.y - from.y) * (to.x - from.x) - (point.x - from.x) * (to.y - from.y)
-  if (Math.abs(cross) > EPSILON) return false
-
-  const dot = (point.x - from.x) * (to.x - from.x) + (point.y - from.y) * (to.y - from.y)
-  if (dot < -EPSILON) return false
-
-  const squaredLen = Math.pow(to.x - from.x, 2) + Math.pow(to.y - from.y, 2)
-  if (dot - squaredLen > EPSILON) return false
-  return true
-}
-
-const isSegmentEndpoint = (point: Point, segment: { from: Point; to: Point }): boolean => {
-  return pointsEqual(point, segment.from) || pointsEqual(point, segment.to)
-}
-
 const classifyEndpoint = (component: PlacedComponent, pinName: string): EndpointMeta => {
   const point = getEndpointPoint(component, pinName)
 
@@ -202,7 +188,7 @@ const classifyEndpoint = (component: PlacedComponent, pinName: string): Endpoint
     }
   }
 
-  if (component.catalogId === 'net' || component.catalogId === 'netport') {
+  if (component.catalogId === 'net' || component.catalogId === 'netport' || component.catalogId === 'powersymbol') {
     const boundNetName = String(component.props.netName || component.props.name || component.name || '').trim() || undefined
     return {
       componentId: component.id,
@@ -219,10 +205,7 @@ const classifyEndpoint = (component: PlacedComponent, pinName: string): Endpoint
       componentId: component.id,
       pinName,
       kind: 'label',
-      point,
-      boundNetId: component.props.bindToNet ? String(component.props.netId || '').trim() || undefined : undefined,
-      boundNetName: component.props.bindToNet ? String(component.props.net || component.props.netName || '').trim() || undefined : undefined,
-      netAlias: String(component.props.net || component.props.netName || '').trim() || undefined
+      point
     }
   }
 
@@ -249,6 +232,7 @@ export const buildElectricalGraphModel = (
   const endpointByKey = new Map<string, EndpointMeta>()
   const uf = new UnionFind()
   const rawSegments: Array<{ id: string; from: Point; to: Point; wireId: string }> = []
+  const junctionGraph = solveJunctionGraph(components, wires)
 
   const endpointKey = (componentId: string, pinName: string): string => `${componentId}::${pinName}`
 
@@ -267,7 +251,6 @@ export const buildElectricalGraphModel = (
 
     uf.add(fromKey)
     uf.add(toKey)
-    uf.union(fromKey, toKey)
 
     const routePoints = Array.isArray(wire.routePoints) && wire.routePoints.length >= 2
       ? wire.routePoints.map(point => ({ x: Number(point.x), y: Number(point.y) }))
@@ -287,20 +270,24 @@ export const buildElectricalGraphModel = (
     }
   })
 
-  const endpoints = [...endpointByKey.entries()]
-  endpoints.forEach(([key, endpoint]) => {
-    rawSegments.forEach((segment) => {
-      if (isSegmentEndpoint(endpoint.point, segment)) return
-      if (isPointOnSegment(endpoint.point, segment)) {
-        // Endpoint touching a segment is an electrical join.
-        const segmentRootCandidate = wires.find(wire => segment.id.startsWith(`${wire.id}:`))
-        if (!segmentRootCandidate) return
-        const segmentEndpointKey = endpointKey(segmentRootCandidate.from.componentId, segmentRootCandidate.from.pinName)
-        if (endpointByKey.has(segmentEndpointKey)) {
-          uf.union(key, segmentEndpointKey)
-        }
-      }
-    })
+  junctionGraph.endpointKeys.forEach(key => uf.add(key))
+  junctionGraph.unions.forEach(([a, b]) => {
+    if (endpointByKey.has(a) && endpointByKey.has(b)) uf.union(a, b)
+  })
+
+  const netAnchorKeysByName = new Map<string, string[]>()
+  endpointByKey.forEach((meta, key) => {
+    if (meta.kind !== 'net-anchor') return
+    const name = String(meta.boundNetName || '').trim().toUpperCase()
+    if (!name) return
+    const keys = netAnchorKeysByName.get(name) || []
+    keys.push(key)
+    netAnchorKeysByName.set(name, keys)
+  })
+  netAnchorKeysByName.forEach((keys) => {
+    for (let i = 1; i < keys.length; i += 1) {
+      uf.union(keys[0], keys[i])
+    }
   })
 
   const groupByRoot = new Map<string, string[]>()

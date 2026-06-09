@@ -121,7 +121,7 @@ export type PowerSymbol = {
 /**
  * A net label placed on the schematic.
  * Export target: <netlabel net="NETNAME" />
- * Used to name nets and imply connections without drawing a physical wire.
+ * Visual only: displays a net name near geometry but never creates connectivity.
  */
 export type SchematicNetLabel = {
   id: string
@@ -131,9 +131,6 @@ export type SchematicNetLabel = {
   x: number
   y: number
   rotation?: number
-  /** Which pin/component this label is electrically attached to (optional anchor) */
-  anchorComponentId?: string
-  anchorPinName?: string
 }
 
 /**

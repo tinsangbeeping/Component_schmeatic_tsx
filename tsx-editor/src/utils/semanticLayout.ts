@@ -62,8 +62,8 @@ export function classifyComponent(catalogId: string): ComponentKind {
 
 /**
  * Filter out all net-marker components before passing to ELK.
- * netlabels and power symbols provide electrical merging in the truth graph
- * but must NOT appear as routing nodes in the ELK graph.
+ * netlabels are visual-only, and power/net markers are handled outside ELK;
+ * none of them should appear as routing nodes in the ELK graph.
  */
 export function filterLayoutCandidates(components: PlacedComponent[]): PlacedComponent[] {
   return components.filter(c => classifyComponent(c.catalogId) !== 'net-marker')

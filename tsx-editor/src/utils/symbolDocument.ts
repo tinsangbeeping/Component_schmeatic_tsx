@@ -527,6 +527,10 @@ export const importSymbolTsxToDocument = (tsx: string, symbolNameHint: string): 
   const body = tsx.match(/<symbol\b[^>]*>([\s\S]*?)<\/symbol>/)?.[1] || ''
   const document = createSymbolDocument(symbolNameHint)
   let needsManualReview = false
+  const explicitEditorSymbolWidth = body.match(/\{\/\*\s*\/\/\s*editorSymbolWidth=\{([^}]+)\}\s*\*\/\}/)?.[1]
+  const explicitEditorSymbolHeight = body.match(/\{\/\*\s*\/\/\s*editorSymbolHeight=\{([^}]+)\}\s*\*\/\}/)?.[1]
+  const parsedEditorSymbolWidth = explicitEditorSymbolWidth !== undefined ? Number(explicitEditorSymbolWidth) : NaN
+  const parsedEditorSymbolHeight = explicitEditorSymbolHeight !== undefined ? Number(explicitEditorSymbolHeight) : NaN
 
   const lineTags = [...body.matchAll(/<schematicline\b[^>]*\/?>(?:<\/schematicline>)?/g)].map(match => match[0])
   lineTags.forEach(tag => {
@@ -700,7 +704,12 @@ export const importSymbolTsxToDocument = (tsx: string, symbolNameHint: string): 
   }
 
   const inferredHeight = inferImportedSymbolHeight(document.shapes, importedPorts)
-  document.height = inferredHeight.height
+  document.width = Number.isFinite(parsedEditorSymbolWidth) && parsedEditorSymbolWidth > 0
+    ? parsedEditorSymbolWidth
+    : document.width
+  document.height = Number.isFinite(parsedEditorSymbolHeight) && parsedEditorSymbolHeight > 0
+    ? parsedEditorSymbolHeight
+    : inferredHeight.height
   document.shapes = document.shapes.map(shape => flipImportedShapeY(shape, document.height))
   document.ports = distributePortsWithinBoundary(importedPorts.map(port => flipImportedPortY(port, document.height)), document.width, document.height)
 

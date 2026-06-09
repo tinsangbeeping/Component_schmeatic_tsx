@@ -11,6 +11,8 @@
  */
 
 import JSZip from 'jszip'
+import React from '../node_modules/@tscircuit/core/node_modules/react/index.js'
+import { Circuit } from '@tscircuit/core'
 import {
   createDefaultWorkspaceFsMap,
   exportWorkspaceJson,
@@ -33,6 +35,9 @@ import {
 } from '../src/utils/projectManager'
 import { classifyFilePath } from '../src/utils/fileClassification'
 import { layoutCircuit } from '../src/utils/elkLayout'
+import { buildElectricalGraphModel } from '../src/net/electricalGraph'
+import { buildRawBlockGraph } from '../src/lib/parts/blockDiagramConverter'
+import { buildCustomChipLayout } from '../src/utils/customChipLayout'
 
 interface WorkspaceState {
   id: string
@@ -41,10 +46,116 @@ interface WorkspaceState {
   activeFilePath: string
 }
 
+const renderTscircuitCoreCircuitJson = async (element: any) => {
+  const circuit = new Circuit()
+  circuit.add(element)
+  await circuit.renderUntilSettled()
+  return circuit.getCircuitJson() as Array<Record<string, any>>
+}
+
+const getBlockingTscircuitErrors = (circuitJson: Array<Record<string, any>>) => {
+  return circuitJson
+    .filter(element => String(element.type || '').includes('error'))
+    .filter(element => {
+      const type = String(element.type || '')
+      return !type.startsWith('pcb_') && type !== 'source_trace_not_connected_error'
+    })
+}
+
+const getSelectorResolutionErrors = (circuitJson: Array<Record<string, any>>) => {
+  return circuitJson
+    .filter(element => String(element.type || '').includes('error'))
+    .filter(element => !String(element.type || '').startsWith('pcb_'))
+}
+
+const assertCoreResolvesSubcircuitInstancePorts = async (
+  subcircuitName: string,
+  ports: string[]
+) => {
+  function RuntimeInterfaceBlock(props: { name: string }) {
+    return React.createElement('subcircuit', { name: props.name },
+      ...ports.map(port => React.createElement('port', { key: port, name: port }))
+    )
+  }
+
+  const netAndTraceChildren = ports.flatMap(port => [
+    React.createElement('net', { key: `net-${port}`, name: `${port}_NET` }),
+    React.createElement('trace', {
+      key: `trace-${port}`,
+      from: `net.${port}_NET`,
+      to: `.${subcircuitName}1 > .${port}`
+    })
+  ])
+
+  const circuitJson = await renderTscircuitCoreCircuitJson(
+    React.createElement('board', null,
+      React.createElement(RuntimeInterfaceBlock, { name: `${subcircuitName}1` }),
+      ...netAndTraceChildren
+    )
+  )
+  const selectorErrors = getSelectorResolutionErrors(circuitJson)
+  assert(
+    selectorErrors.length === 0,
+    `@tscircuit/core could not resolve exported subcircuit instance ports for ${subcircuitName}: ${JSON.stringify(selectorErrors)}`
+  )
+  ports.forEach((port) => {
+    assert(
+      circuitJson.some(element => element.type === 'source_port' && (element.port_hints || []).includes(port)),
+      `@tscircuit/core Circuit JSON should expose subcircuit port "${port}"`
+    )
+  })
+}
+
 const SCHEMATIC_MAIN = 'schematics/main.tsx'
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
+}
+
+const assertValidExportedPortDirections = (tsx: string, label: string) => {
+  const valid = new Set(['up', 'down', 'left', 'right'])
+  const portTags = [...tsx.matchAll(/<port\b[^>]*\/?>(?:<\/port>)?/g)].map(match => match[0])
+  portTags.forEach((tag) => {
+    const direction = tag.match(/\bdirection=["']([^"']+)["']/)?.[1]
+    if (direction !== undefined) {
+      assert(valid.has(direction), `${label}: invalid exported port direction "${direction}" in ${tag}`)
+    }
+  })
+}
+
+const assertGeneratedTraceSelectorsResolve = (tsx: string, label: string) => {
+  const componentNames = new Set<string>()
+  const standalonePortNames = new Set<string>()
+  const componentTags = [...tsx.matchAll(/<([A-Za-z_][A-Za-z0-9_]*)\b([^>]*)\/?>(?:<\/\1>)?/g)]
+
+  componentTags.forEach((match) => {
+    const tag = match[1]
+    const attrs = match[2] || ''
+    const name = attrs.match(/\bname=["']([^"']+)["']/)?.[1]
+    if (!name) return
+    if (tag === 'port') {
+      standalonePortNames.add(name)
+      return
+    }
+    if (['trace', 'net', 'netlabel', 'symbol', 'board', 'subcircuit'].includes(tag)) return
+    componentNames.add(name)
+  })
+
+  const selectorAttrs = [...tsx.matchAll(/<trace\b[^>]*\b(?:from|to)=["'](\.[^"']+\s+>\s+\.[^"']+)["']/g)]
+  selectorAttrs.forEach((match) => {
+    const selector = match[1]
+    const selectorMatch = selector.match(/^\.([A-Za-z_][A-Za-z0-9_]*)\s+>\s+\.([A-Za-z_][A-Za-z0-9_]*)$/)
+    if (!selectorMatch) return
+    const componentName = selectorMatch[1]
+    const portName = selectorMatch[2]
+    assert(componentNames.has(componentName), `${label}: trace selector ${selector} references missing component "${componentName}"`)
+    assert(!(portName === 'port' && standalonePortNames.has(componentName)), `${label}: trace selector ${selector} incorrectly targets standalone <port name="${componentName}" />`)
+  })
+}
+
+const assertGeneratedTsxExportCompatibility = (tsx: string, label: string) => {
+  assertValidExportedPortDirections(tsx, label)
+  assertGeneratedTraceSelectorsResolve(tsx, label)
 }
 
 function stableObject<T extends Record<string, any>>(obj: T): T {
@@ -196,6 +307,257 @@ export function EFR_t1(props: { name: string; schX?: number; schY?: number }) {
   assert(!visualOnlyExport.includes('<trace'), 'visual-only labels/primitives must not export traces')
   assert(visualOnlyExport.includes('<schematicline'), 'schematicline should be preserved as visual layout')
   assert(visualOnlyExport.includes('<schematicarc'), 'schematicarc should be preserved as visual layout')
+  const bindToNetIgnoredGraph = buildElectricalGraphModel(
+    [
+      {
+        id: 'tp1',
+        catalogId: 'testpoint',
+        name: 'TP1',
+        props: { name: 'TP1', schX: 0, schY: 0 }
+      },
+      {
+        id: 'label1',
+        catalogId: 'netlabel',
+        name: 'netlabel-GND',
+        props: { net: 'GND', netId: 'net__GND', bindToNet: true, schX: 10, schY: 10 }
+      }
+    ],
+    [
+      {
+        id: 'wire-label-to-pin',
+        from: { componentId: 'label1', pinName: 'port' },
+        to: { componentId: 'tp1', pinName: 'pin1' }
+      }
+    ]
+  )
+  assert(
+    !bindToNetIgnoredGraph.nets.some(net => net.name === 'GND' || net.id === 'net__GND'),
+    'netlabel bindToNet must be ignored by the electrical graph'
+  )
+  const junctionProbeComponents = [
+    { id: 'tp-a', catalogId: 'testpoint', name: 'TP_A', props: { schX: 0, schY: 0 } },
+    { id: 'tp-b', catalogId: 'testpoint', name: 'TP_B', props: { schX: 100, schY: 0 } },
+    { id: 'tp-c', catalogId: 'testpoint', name: 'TP_C', props: { schX: 50, schY: -50 } },
+    { id: 'tp-d', catalogId: 'testpoint', name: 'TP_D', props: { schX: 50, schY: 50 } },
+    { id: 'tp-e', catalogId: 'testpoint', name: 'TP_E', props: { schX: 50, schY: 0 } },
+    { id: 'tp-f', catalogId: 'testpoint', name: 'TP_F', props: { schX: 50, schY: 90 } }
+  ]
+  const crossingOnlyWires = [
+    {
+      id: 'horizontal',
+      from: { componentId: 'tp-a', pinName: 'pin1' },
+      to: { componentId: 'tp-b', pinName: 'pin1' }
+    },
+    {
+      id: 'vertical-crossing',
+      from: { componentId: 'tp-c', pinName: 'pin1' },
+      to: { componentId: 'tp-d', pinName: 'pin1' }
+    }
+  ]
+  const endpointToSegmentWires = [
+    crossingOnlyWires[0],
+    {
+      id: 'endpoint-on-horizontal',
+      from: { componentId: 'tp-e', pinName: 'pin1' },
+      to: { componentId: 'tp-f', pinName: 'pin1' }
+    }
+  ]
+  const componentSetsByNet = (graph: ReturnType<typeof buildElectricalGraphModel>) =>
+    graph.nets
+      .map(net => graph.connections
+        .filter(connection => connection.netId === net.id)
+        .map(connection => connection.type === 'pin-to-net' ? connection.pin.componentId : connection.portId)
+        .sort()
+        .join(','))
+      .filter(Boolean)
+      .sort()
+  const rawComponentSetsByNet = (graph: ReturnType<typeof buildRawBlockGraph>) =>
+    graph.rawNets
+      .map(net => [...net.componentIds].sort().join(','))
+      .filter(Boolean)
+      .sort()
+
+  const crossingElectricalGraph = buildElectricalGraphModel(junctionProbeComponents, crossingOnlyWires)
+  const crossingBlockGraph = buildRawBlockGraph(junctionProbeComponents, crossingOnlyWires)
+  assert(componentSetsByNet(crossingElectricalGraph).length === 2, 'electrical graph should not connect crossing-only wires')
+  assert(
+    JSON.stringify(rawComponentSetsByNet(crossingBlockGraph)) === JSON.stringify(componentSetsByNet(crossingElectricalGraph)),
+    'block diagram raw nets must match electrical graph for crossing-only wires'
+  )
+
+  const endpointElectricalGraph = buildElectricalGraphModel(junctionProbeComponents, endpointToSegmentWires)
+  const endpointBlockGraph = buildRawBlockGraph(junctionProbeComponents, endpointToSegmentWires)
+  assert(
+    componentSetsByNet(endpointElectricalGraph).includes('tp-a,tp-b,tp-e,tp-f'),
+    'electrical graph should connect valid endpoint-to-segment contact'
+  )
+  assert(
+    JSON.stringify(rawComponentSetsByNet(endpointBlockGraph)) === JSON.stringify(componentSetsByNet(endpointElectricalGraph)),
+    'block diagram raw nets must match electrical graph for endpoint-to-segment connectivity'
+  )
+  const powerSymbolComponents = [
+    { id: 'ps-tp1', catalogId: 'testpoint', name: 'TP1', props: { name: 'TP1', schX: 0, schY: 0 } },
+    { id: 'ps-tp2', catalogId: 'testpoint', name: 'TP2', props: { name: 'TP2', schX: 0, schY: 60 } },
+    { id: 'ps-net', catalogId: 'net', name: 'GND', props: { name: 'GND', role: 'ground', scope: 'global', internalHelper: true, schX: 80, schY: 0 } },
+    { id: 'ps-gnd1', catalogId: 'powersymbol', name: 'GND', props: { name: 'GND', netName: 'GND', role: 'ground', scope: 'global', powerSymbolId: 'ps-1', schX: 80, schY: 0 } },
+    { id: 'ps-gnd2', catalogId: 'powersymbol', name: 'GND', props: { name: 'GND', netName: 'GND', role: 'ground', scope: 'global', powerSymbolId: 'ps-2', schX: 80, schY: 60 } },
+    { id: 'ps-label1', catalogId: 'netlabel', name: 'netlabel-GND', props: { net: 'GND', role: 'ground', isPowerSymbolLabel: true, schX: 98, schY: 0 } },
+    { id: 'ps-label2', catalogId: 'netlabel', name: 'netlabel-GND', props: { net: 'GND', role: 'ground', isPowerSymbolLabel: true, schX: 98, schY: 60 } }
+  ]
+  const powerSymbolWires = [
+    {
+      id: 'ps-wire-1',
+      from: { componentId: 'ps-tp1', pinName: 'pin1' },
+      to: { componentId: 'ps-gnd1', pinName: 'port' }
+    },
+    {
+      id: 'ps-wire-2',
+      from: { componentId: 'ps-tp2', pinName: 'pin1' },
+      to: { componentId: 'ps-gnd2', pinName: 'port' }
+    }
+  ]
+  const powerSymbolGraph = buildElectricalGraphModel(powerSymbolComponents, powerSymbolWires)
+  const gndNet = powerSymbolGraph.nets.find(net => net.name === 'GND')
+  assert(!!gndNet, 'power symbols should create a named GND electrical net')
+  const gndConnectedComponents = powerSymbolGraph.connections
+    .filter(connection => connection.netId === gndNet!.id)
+    .map(connection => connection.type === 'pin-to-net' ? connection.pin.componentId : connection.portId)
+    .sort()
+  assert(gndConnectedComponents.includes('ps-tp1') && gndConnectedComponents.includes('ps-tp2'), 'same-named GND power symbols should connect both testpoints')
+  const powerSymbolExport = minimalImportExportTestUtils.exportCanvasToTSX(
+    SCHEMATIC_MAIN,
+    powerSymbolComponents,
+    powerSymbolWires
+  )
+  assert(powerSymbolExport.includes('<net name="GND" role="ground" scope="global" />'), 'power symbol export should include explicit GND net declaration')
+  assert(powerSymbolExport.includes('<trace from=".TP1 > .pin1" to="net.GND" />'), 'power symbol export should connect TP1 to net.GND')
+  assert(powerSymbolExport.includes('<trace from=".TP2 > .pin1" to="net.GND" />'), 'power symbol export should connect TP2 to net.GND')
+  assert((powerSymbolExport.match(/<netlabel net="GND"/g) || []).length === 2, 'power symbol export should keep visual GND labels')
+  const interfacePortComponents = [
+    { id: 'if-tp1', catalogId: 'testpoint', name: 'TP_IF', props: { name: 'TP_IF', schX: 0, schY: 0 } },
+    { id: 'if-vin', catalogId: 'public-port', name: 'VIN', props: { publicPortName: 'VIN', schX: 60, schY: 0 } }
+  ]
+  const interfacePortWires = [
+    {
+      id: 'if-wire',
+      from: { componentId: 'if-tp1', pinName: 'pin1' },
+      to: { componentId: 'if-vin', pinName: 'port' }
+    }
+  ]
+  const interfaceGraph = buildElectricalGraphModel(interfacePortComponents, interfacePortWires)
+  assert(interfaceGraph.ports.some(port => port.name === 'VIN' && port.netId), 'InterfacePort should participate in electricalGraph as a port')
+  const interfaceBlockGraph = buildRawBlockGraph(interfacePortComponents, interfacePortWires)
+  assert(interfaceBlockGraph.rawNets.some(net => net.componentIds.includes('if-tp1') && net.componentIds.includes('if-vin')), 'block diagram raw nets should include InterfacePort connectivity')
+  const interfaceExport = minimalImportExportTestUtils.exportCanvasToTSX(
+    'subcircuits/InterfaceProbe.tsx',
+    interfacePortComponents,
+    interfacePortWires
+  )
+  assertGeneratedTsxExportCompatibility(interfaceExport, 'InterfaceProbe export')
+  const interfaceCircuitJson = minimalImportExportTestUtils.buildCanonicalCircuitJson(
+    'subcircuits/InterfaceProbe.tsx',
+    interfacePortComponents,
+    interfacePortWires
+  )
+  assert(interfaceCircuitJson.schema === 'simple-svg-circuit-json/v1', 'canonical Circuit JSON export should declare the v1 schema')
+  assert(interfaceCircuitJson.interfacePorts.some(port => port.name === 'VIN'), 'canonical Circuit JSON should preserve InterfacePort VIN')
+  assert(interfaceCircuitJson.subcircuits.some(subcircuit => subcircuit.name === 'InterfaceProbe' && subcircuit.ports.some(port => port.name === 'VIN')), 'canonical Circuit JSON should expose subcircuit ports')
+  assert(interfaceCircuitJson.traces.some(trace => trace.to.kind === 'interface-port' && trace.to.port === 'VIN'), 'canonical Circuit JSON traces should target InterfacePort before TSX serialization')
+  assert(interfaceExport.includes('<port'), 'InterfacePort should export to <port /> inside subcircuits')
+  assert(interfaceExport.includes('name="VIN"'), 'InterfacePort export should preserve the public port name')
+  assert(interfaceExport.includes('connections?: Partial<Record<typeof ports[number], string>>'), 'subcircuit export should expose typed connection props for InterfacePorts')
+  assert(interfaceExport.includes('<trace from=".TP_IF > .pin1" to={props.connections?.VIN ?? "net.VIN"} />'), 'InterfacePort traces should export through tscircuit connection props, not .VIN > .port selectors')
+  const canonicalInterfaceExample = [
+    'export const ports = ["VIN"] as const',
+    'connections?: Partial<Record<typeof ports[number], string>>',
+    '<port',
+    'name="VIN"',
+    '<trace from=".TP_IF > .pin1" to={props.connections?.VIN ?? "net.VIN"} />'
+  ]
+  canonicalInterfaceExample.forEach(fragment => {
+    assert(interfaceExport.includes(fragment), `minimal InterfacePort TSX example should include: ${fragment}`)
+  })
+
+  useEditorStore.getState().createWorkspace('Interface Workflow')
+  useEditorStore.getState().setActiveFilePath(SCHEMATIC_MAIN)
+  useEditorStore.getState().addPlacedComponent({
+    id: 'workflow-chip',
+    catalogId: 'chip',
+    name: 'U_PM',
+    props: { name: 'U_PM', schX: 100, schY: 100 },
+    tsxSnippet: ''
+  })
+  useEditorStore.getState().createSubcircuit('PowerModule', ['workflow-chip'], [
+    { componentId: 'workflow-chip', pinName: 'pin1', portName: 'VIN' },
+    { componentId: 'workflow-chip', pinName: 'pin2', portName: 'GND' },
+    { componentId: 'workflow-chip', pinName: 'pin5', portName: 'VOUT' }
+  ])
+  let workflowState = useEditorStore.getState()
+  const powerModuleSource = workflowState.fsMap['subcircuits/PowerModule.tsx'] || ''
+  assert(powerModuleSource.includes('export const ports = ["VIN", "GND", "VOUT"] as const'), 'created subcircuit should preserve VIN/GND/VOUT port declaration')
+  assert(powerModuleSource.includes('<port') && powerModuleSource.includes('name="VIN"') && powerModuleSource.includes('name="GND"') && powerModuleSource.includes('name="VOUT"'), 'created subcircuit should export visible InterfacePorts as <port />')
+  ;['VIN', 'GND', 'VOUT'].forEach((port) => {
+    assert(powerModuleSource.includes(`name="${port}"`), `PowerModule definition should contain <port name="${port}" />`)
+  })
+
+  const workflowInstance = workflowState.placedComponents.find(component => component.catalogId === 'subcircuit-instance' && component.props.subcircuitName === 'PowerModule')
+  assert(!!workflowInstance, 'createSubcircuit should replace selection with a PowerModule instance in parent schematic')
+  assert(JSON.stringify(workflowInstance!.props.ports) === JSON.stringify(['VIN', 'GND', 'VOUT']), 'parent subcircuit instance should expose VIN/GND/VOUT ports')
+  ;['VIN', 'GND', 'VOUT'].forEach((port) => {
+    assert((workflowInstance!.props.ports as string[]).includes(port), `PowerModule instance should expose port ${port}`)
+  })
+  await assertCoreResolvesSubcircuitInstancePorts('PowerModule', ['VIN', 'GND', 'VOUT'])
+  await assertCoreResolvesSubcircuitInstancePorts('Switch_deb_led', ['GND', 'power'])
+
+  const parentNetports = [
+    { id: 'workflow-battery', name: 'BATTERY', y: 88 },
+    { id: 'workflow-gnd', name: 'GND', y: 108 },
+    { id: 'workflow-vout', name: 'VOUT_NET', y: 128 }
+  ]
+  parentNetports.forEach(({ id, name, y }) => {
+    useEditorStore.getState().addPlacedComponent({
+      id,
+      catalogId: 'netport',
+      name,
+      props: { name, netName: name, schX: 20, schY: y },
+      tsxSnippet: ''
+    })
+  })
+  ;[
+    ['workflow-battery', 'VIN'],
+    ['workflow-gnd', 'GND'],
+    ['workflow-vout', 'VOUT']
+  ].forEach(([netportId, portName]) => {
+    useEditorStore.getState().startWiring(netportId, 'port')
+    useEditorStore.getState().completeWiring(workflowInstance!.id, portName)
+  })
+  workflowState = useEditorStore.getState()
+  const workflowParentSource = workflowState.fsMap[SCHEMATIC_MAIN] || ''
+  const workflowInstanceName = workflowInstance!.name
+  assertGeneratedTsxExportCompatibility(powerModuleSource, 'PowerModule subcircuit export')
+  assertGeneratedTsxExportCompatibility(workflowParentSource, 'PowerModule parent export')
+  assert(workflowParentSource.includes('<PowerModule'), 'parent schematic should instantiate the created PowerModule')
+  assert(workflowParentSource.includes(`name="${workflowInstanceName}"`), 'parent schematic should preserve the created PowerModule instance name')
+  assert(workflowParentSource.includes('connections={{ VIN: "net.BATTERY", GND: "net.GND", VOUT: "net.VOUT_NET" }}'), 'parent schematic should connect public ports through tscircuit instance connections')
+  assert(!workflowParentSource.includes(`.${workflowInstanceName} > .VIN`), 'parent export should not emit unresolved subcircuit port trace selectors')
+
+  const workflowBlockGraph = buildRawBlockGraph(workflowState.placedComponents, workflowState.wires)
+  const powerModuleBlock = workflowBlockGraph.rawBlocks.find(block => block.memberComponentIds.includes(workflowInstance!.id))
+  assert(!!powerModuleBlock, 'block diagram should include created PowerModule instance')
+  assert(['VIN', 'GND', 'VOUT'].every(port => powerModuleBlock!.subtitle?.includes(port)), 'block diagram should show VIN/GND/VOUT on the PowerModule block')
+
+  const workflowElectricalGraph = buildElectricalGraphModel(workflowState.placedComponents, workflowState.wires)
+  const batteryNet = workflowElectricalGraph.nets.find(net => net.name === 'BATTERY')
+  assert(!!batteryNet, 'electricalGraph should include parent BATTERY net')
+  assert(
+    workflowElectricalGraph.connections.some(connection =>
+      connection.netId === batteryNet!.id &&
+      connection.type === 'pin-to-net' &&
+      connection.pin.componentId === workflowInstance!.id &&
+      connection.pin.pinName === 'VIN'
+    ),
+    'electricalGraph should map PowerModule.VIN to BATTERY'
+  )
 
   // Standalone single-file imports should normalize safely.
   const standaloneSubcircuitFile = `import React from "react"
@@ -310,6 +672,7 @@ export default function ImportedThing(props: { name: string; schX?: number; schY
   assert(normalizedAdvancedImport.includes('pinLabels={{'), 'advanced IC schematic should preserve explicit pinLabels')
   assert(normalizedAdvancedImport.includes('schPinArrangement={{'), 'advanced IC schematic should preserve explicit schPinArrangement')
   assert(normalizedAdvancedImport.includes('pinAttributes={{'), 'advanced IC schematic should preserve explicit pinAttributes')
+  assert(normalizedAdvancedImport.includes('footprint="soic14"'), 'advanced IC schematic should preserve imported explicit footprint')
   assert(!normalizedAdvancedImport.includes('symbolPreset="npn-bce-template"'), 'wrong transistor preset should not appear')
   assert(!normalizedAdvancedImport.includes('footprint="soic8"'), 'mismatched SOIC-8 footprint should not appear')
 
@@ -404,8 +767,138 @@ export default function ImportedThing(props: { name: string; schX?: number; schY
     parsedConnectionsOnly.components,
     parsedConnectionsOnly.wires
   )
+  assertGeneratedTsxExportCompatibility(generatedConnectionsOnly, 'connections-only board export')
+  assert(generatedConnectionsOnly.includes('<port name="pin1"'), 'exported customchip should declare named symbol ports that trace selectors can resolve')
+  assert(generatedConnectionsOnly.includes('pinLabels={{'), 'exported customchip should preserve named pin labels instead of editor-only pin metadata')
+  assert(generatedConnectionsOnly.includes('pin1: "pin1"'), 'exported customchip pinLabels should use physical pin keys for tscircuit compatibility')
+  assert(generatedConnectionsOnly.includes('footprint="qfn32"'), 'exported customchip should preserve imported explicit qfn32 footprint')
   assert(generatedConnectionsOnly.includes('<trace from=".R1 > .pin2" to="net.BODEN" />'), 'connections-only import should emit net traces for synthesized resistor connections')
   assert(generatedConnectionsOnly.includes('<trace from=".C1 > .pin1" to="net.DVDD" />'), 'connections-only import should emit net traces for synthesized capacitor connections')
+
+  const staleSoicExport = minimalImportExportTestUtils.exportCanvasToTSX(
+    SCHEMATIC_MAIN,
+    [
+      {
+        id: 'stale-soic-chip',
+        catalogId: 'customchip',
+        name: 'U_STALE',
+        props: {
+          name: 'U_STALE',
+          schX: 0,
+          schY: 0,
+          footprint: 'soic8',
+          pinCount: 7,
+          leftPins: 2,
+          rightPins: 4,
+          topPins: 1,
+          bottomPins: 0,
+          pinNames: 'L1=L1,L2=L2,R1=R1,R2=R2,R3=R3,R4=R4,U1=U1'
+        },
+        tsxSnippet: ''
+      }
+    ],
+    []
+  )
+  assertGeneratedTsxExportCompatibility(staleSoicExport, 'stale SOIC customchip export')
+  assert(staleSoicExport.includes('pin7: "U1"'), '7-port customchip export should preserve all seven editor pins')
+  assert(!staleSoicExport.includes('footprint="soic8"'), '7-port logical CustomChip must not export stale SOIC-8 footprint metadata')
+
+  const noFootprintCustomChip = {
+    id: 'nofp-chip',
+    catalogId: 'customchip',
+    name: 'U_NOFP',
+    props: {
+      name: 'U_NOFP',
+      schX: 0,
+      schY: 0,
+      pinCount: 6,
+      leftPins: 2,
+      rightPins: 2,
+      topPins: 1,
+      bottomPins: 1,
+      pinNames: 'L1=IN,L2=EN,R1=OUT,R2=FB,U1=VCC,D1=GND'
+    },
+    tsxSnippet: ''
+  }
+  const noFootprintLayout = buildCustomChipLayout(noFootprintCustomChip.props, noFootprintCustomChip.name)
+  assert(noFootprintLayout.pins.length === 6, 'CustomChip schematic layout must be generated from pin counts without footprint')
+  assert(noFootprintLayout.pins.some(pin => pin.name === 'VCC' && pin.side === 'top'), 'CustomChip schematic layout should preserve top-side pin labels without footprint')
+  assert(noFootprintLayout.pins.some(pin => pin.name === 'GND' && pin.side === 'bottom'), 'CustomChip schematic layout should preserve bottom-side pin labels without footprint')
+  const noFootprintExport = minimalImportExportTestUtils.exportCanvasToTSX(
+    SCHEMATIC_MAIN,
+    [noFootprintCustomChip],
+    []
+  )
+  assertGeneratedTsxExportCompatibility(noFootprintExport, 'no-footprint customchip export')
+  assert(!noFootprintExport.includes('footprint='), 'CustomChip with no footprint must export no footprint metadata')
+  assert(noFootprintExport.includes('pin5: "VCC"') && noFootprintExport.includes('pin6: "GND"'), 'CustomChip with no footprint should export valid pinLabels from schematic pins')
+  assert(noFootprintExport.includes('name="VCC" direction="up" side="top"'), 'top schematic pin must export with tscircuit direction up')
+  assert(noFootprintExport.includes('name="GND" direction="down" side="bottom"'), 'bottom schematic pin must export with tscircuit direction down')
+
+  const preservedSymbolCustomChip = {
+    id: 'preserved-symbol-chip',
+    catalogId: 'customchip',
+    name: 'U_SYMBOL',
+    props: {
+      name: 'U_SYMBOL',
+      schX: 0,
+      schY: 0,
+      pinCount: 3,
+      leftPins: 2,
+      rightPins: 1,
+      topPins: 0,
+      bottomPins: 0,
+      pinNames: 'L1=INP,L2=INN,R1=OUT',
+      symbolWidth: 80,
+      symbolHeight: 60,
+      symbolShapes: [
+        { id: 'line-a', kind: 'schematicline', x1: 5, y1: 5, x2: 35, y2: 25 },
+        { id: 'rect-a', kind: 'schematicrect', cx: 30, cy: 30, width: 28, height: 18 },
+        { id: 'circle-a', kind: 'schematiccircle', cx: 48, cy: 30, radius: 6 },
+        { id: 'arc-a', kind: 'schematicarc', cx: 55, cy: 30, radius: 10, startAngle: 10, endAngle: 170, direction: 'clockwise' },
+        { id: 'text-a', kind: 'schematictext', x: 22, y: 48, text: 'AMP' }
+      ],
+      symbolPorts: [
+        { name: 'INP', schX: 0, schY: 20, side: 'left', order: 0 },
+        { name: 'INN', schX: 0, schY: 40, side: 'left', order: 1 },
+        { name: 'OUT', schX: 80, schY: 30, side: 'right', order: 0 }
+      ]
+    },
+    tsxSnippet: ''
+  }
+  const preservedLayout = buildCustomChipLayout(preservedSymbolCustomChip.props, preservedSymbolCustomChip.name)
+  assert(preservedLayout.pins.length === 3, 'CustomChip pin list should still be available when preserved symbol graphics exist')
+  const preservedSymbolExport = minimalImportExportTestUtils.exportCanvasToTSX(
+    SCHEMATIC_MAIN,
+    [preservedSymbolCustomChip],
+    []
+  )
+  assertGeneratedTsxExportCompatibility(preservedSymbolExport, 'preserved symbol customchip export')
+  assert(preservedSymbolExport.includes('<schematicline'), 'CustomChip export should preserve imported symbol line geometry')
+  assert(preservedSymbolExport.includes('<schematicrect'), 'CustomChip export should preserve imported symbol rectangle geometry')
+  assert(preservedSymbolExport.includes('<schematiccircle'), 'CustomChip export should preserve imported symbol circle geometry')
+  assert(preservedSymbolExport.includes('<schematicarc'), 'CustomChip export should preserve imported symbol arc geometry')
+  assert(preservedSymbolExport.includes('<schematictext'), 'CustomChip export should preserve imported symbol text geometry')
+  assert(preservedSymbolExport.includes('pin1: "INP"') && preservedSymbolExport.includes('pin3: "OUT"'), 'CustomChip export should derive pinLabels from preserved symbol ports')
+  assert(!preservedSymbolExport.includes('name="L1"'), 'CustomChip export with preserved symbol ports should not regenerate generic L/R slot ports')
+  const reparsedPreservedSymbol = minimalImportExportTestUtils.parseImportedTSXToCanvas(
+    preservedSymbolExport,
+    SCHEMATIC_MAIN
+  )
+  const reparsedPreservedChip = reparsedPreservedSymbol.components.find(component => component.name === 'U_SYMBOL')
+  assert(reparsedPreservedChip?.catalogId === 'customchip', 're-imported preserved symbol should remain a CustomChip')
+  const reparsedShapes = (reparsedPreservedChip?.props.symbolShapes || []) as any[]
+  const reparsedPorts = (reparsedPreservedChip?.props.symbolPorts || []) as any[]
+  const reparsedShapeKinds = new Set(reparsedShapes.map(shape => String(shape.kind)))
+  ;['schematicline', 'schematicrect', 'schematiccircle', 'schematicarc', 'schematictext'].forEach((kind) => {
+    assert(reparsedShapeKinds.has(kind), `re-imported preserved symbol should keep ${kind}`)
+  })
+  assert(reparsedPorts.length === 3, 're-imported preserved symbol should keep all symbol ports')
+  assert(reparsedPorts.some(port => port.name === 'INP' && port.side === 'left'), 're-imported preserved symbol should keep INP left port')
+  assert(reparsedPorts.some(port => port.name === 'OUT' && port.side === 'right'), 're-imported preserved symbol should keep OUT right port')
+  const reparsedRect = reparsedShapes.find(shape => shape.kind === 'schematicrect') as any
+  const originalRectShape = (preservedSymbolCustomChip.props.symbolShapes as any[]).find(shape => shape.kind === 'schematicrect') as any
+  assert(reparsedRect?.cx === originalRectShape.cx && reparsedRect?.cy === originalRectShape.cy, 're-imported preserved symbol rectangle coordinates should match original editor geometry')
 
   const directShortBoard = `export default () => (
   <board width="60mm" height="40mm">
@@ -450,6 +943,7 @@ export function DEB_CIR_1(props: { name: string; schX?: number; schY?: number })
     parsedPortApi.components,
     parsedPortApi.wires
   )
+  assertGeneratedTsxExportCompatibility(exportedPortApi, 'public port API export')
   assert(exportedPortApi.includes('<port\n      name="END"\n      schX={x + 31.5}\n      schY={y + 8}\n    />'), 'export should preserve real END port coordinates in schX/schY props')
   assert(exportedPortApi.includes('<port\n      name="SIGNAL"\n      schX={x + 2.4}\n      schY={y + 0.6}\n    />'), 'export should preserve real SIGNAL port coordinates in schX/schY props')
   assert(!exportedPortApi.includes('name="END2"'), 'export should never auto-rename END public port to END2')
@@ -981,6 +1475,11 @@ export default function EFR32Power(
       pinLabels={pinLabels}
       symbol={
         <symbol>
+          <schematicrect schX={0} schY={0} width={34} height={22} />
+          <schematicline x1={-17} y1={11} x2={17} y2={11} />
+          <schematiccircle center={{ x: 12, y: -10 }} radius={2} />
+          <schematicarc center={{ x: 0, y: 0 }} radius={8} startAngleDegrees={0} endAngleDegrees={90} direction="clockwise" />
+          <schematictext schX={-11} schY={-10} text="U1C" />
           <port name="RESETN" schX={-15} schY={9} />
           <port name="BODEN" schX={-15} schY={7} />
           <port name="VREGVDD" schX={-15} schY={4} />
@@ -1047,6 +1546,7 @@ export default function EFR32PowerConnections() {
   const efrSymbols = extractAllSymbols(efrState.fsMap)
   const efrMain = efrState.fsMap['schematics/efr_t2_main.tsx'] || ''
   const efrReference = efrState.fsMap['schematics/EFR32PowerConnections.tsx'] || ''
+  const efrSymbolSource = efrState.fsMap['symbols/efr_t2.tsx'] || ''
   const efrPrimarySymbol = efrSymbols.find(symbol => symbol.name === 'EFR32Power')
 
   assert(efrState.activeFilePath === 'schematics/efr_t2_main.tsx', 'EFR batch import should activate efr_t2_main.tsx as the main schematic')
@@ -1060,6 +1560,14 @@ export default function EFR32PowerConnections() {
       && (efrPrimarySymbol?.ports || []).some(port => port.name === 'RESETN'),
     'Symbol-component ports should be extracted from the embedded <symbol>'
   )
+  ;['schematicrect', 'schematicline', 'schematiccircle', 'schematicarc', 'schematictext', 'port'].forEach((tagName) => {
+    assert(efrSymbolSource.includes(`<${tagName}`), `EFR symbol TSX should contain real <${tagName} /> entries, not only pinLabels`)
+  })
+  const efrShapeKinds = new Set((efrPrimarySymbol?.geometry?.shapes || []).map(shape => String((shape as any).kind)))
+  ;['schematicrect', 'schematicline', 'schematiccircle', 'schematicarc', 'schematictext'].forEach((kind) => {
+    assert(efrShapeKinds.has(kind), `EFR symbol registry should preserve ${kind} geometry`)
+  })
+  assert((efrPrimarySymbol?.ports || []).some(port => port.name === 'DVDD' && port.side === 'right'), 'EFR symbol registry should preserve DVDD port side/coordinates')
   assert(efrMain.includes('import EFR32Power from "../symbols/efr_t2"'), 'Main EFR board import should be rewritten to the relocated symbol path')
   assert(efrReference.includes('import EFR32Power from "../symbols/EFR32BG12P332F1024GL125_Power"'), 'Reference EFR board import should be rewritten to the relocated secondary symbol path')
   assert(!efrMain.includes('<trace from="net.DVDD" to="net.SWDIO" />'), 'Invalid DVDD to SWDIO short should be removed during import')
@@ -1070,6 +1578,94 @@ export default function EFR32PowerConnections() {
   const gndAnchors = efrState.placedComponents.filter(component => component.catalogId === 'netport' && String(component.props.netName || component.name) === 'GND')
   assert(dvddAnchors.length > 1, 'Named DVDD net should render as multiple local anchors, not one shared continuous wire hub')
   assert(gndAnchors.length > 1, 'Named GND net should render as multiple local anchors, not one shared continuous wire hub')
+
+  useEditorStore.getState().createWorkspace('EFR Reimport WS')
+  useEditorStore.getState().importFilesBatch(
+    Object.entries(efrState.fsMap)
+      .filter(([fileName]) => fileName.startsWith('schematics/') || fileName.startsWith('symbols/'))
+      .map(([fileName, content]) => ({ fileName, content }))
+  )
+  const efrReimportState = useEditorStore.getState()
+  const efrReimportSymbols = extractAllSymbols(efrReimportState.fsMap)
+  const efrReimportPrimarySymbol = efrReimportSymbols.find(symbol => symbol.name === 'EFR32Power')
+  const efrReimportShapeKinds = new Set((efrReimportPrimarySymbol?.geometry?.shapes || []).map(shape => String((shape as any).kind)))
+  ;['schematicrect', 'schematicline', 'schematiccircle', 'schematicarc', 'schematictext'].forEach((kind) => {
+    assert(efrReimportShapeKinds.has(kind), `EFR exported TSX -> new workspace import should preserve ${kind}`)
+  })
+  assert((efrReimportPrimarySymbol?.ports || []).some(port => port.name === 'DVDD'), 'EFR exported TSX -> new workspace import should preserve DVDD port')
+  assert(efrReimportState.placedComponents.some(component => component.name === 'U1C'), 'EFR exported TSX -> new workspace import should preserve U1C instance name')
+
+  useEditorStore.getState().createWorkspace('Multi Unit Symbol WS')
+  useEditorStore.getState().importFilesBatch([
+    {
+      fileName: 'unit_a.tsx',
+      content: `export default function UnitA(props) {
+  return (
+    <chip name={props.name} schX={props.schX} schY={props.schY} symbol={
+      <symbol>
+        <schematicrect schX={0} schY={0} width={20} height={14} />
+        <schematictext schX={0} schY={0} text="A" />
+        <port name="PA0" schX={-10} schY={0} direction="left" />
+      </symbol>
+    } />
+  )
+}`
+    },
+    {
+      fileName: 'unit_b.tsx',
+      content: `export default function UnitB(props) {
+  return (
+    <chip name={props.name} schX={props.schX} schY={props.schY} symbol={
+      <symbol>
+        <schematiccircle center={{ x: 0, y: 0 }} radius={8} />
+        <schematictext schX={0} schY={0} text="B" />
+        <port name="PB0" schX={10} schY={0} direction="right" />
+      </symbol>
+    } />
+  )
+}`
+    },
+    {
+      fileName: 'unit_c.tsx',
+      content: `export default function UnitC(props) {
+  return (
+    <chip name={props.name} schX={props.schX} schY={props.schY} symbol={
+      <symbol>
+        <schematicline x1={-10} y1={0} x2={10} y2={0} />
+        <schematicarc center={{ x: 0, y: 0 }} radius={8} startAngleDegrees={0} endAngleDegrees={90} direction="clockwise" />
+        <schematictext schX={0} schY={0} text="C" />
+        <port name="VDD" schX={0} schY={8} direction="up" />
+        <port name="VSS" schX={0} schY={-8} direction="down" />
+      </symbol>
+    } />
+  )
+}`
+    },
+    {
+      fileName: 'multi_unit_main.tsx',
+      content: `import UnitA from "./unit_a"
+import UnitB from "./unit_b"
+import UnitC from "./unit_c"
+
+export default function MultiUnitMain() {
+  return (
+    <board width="80mm" height="60mm">
+      <UnitA name="U1A" schX={10} schY={10} />
+      <UnitB name="U1B" schX={30} schY={10} />
+      <UnitC name="U1C" schX={50} schY={10} />
+      <net name="VDD" />
+      <trace from=".U1C > .VDD" to="net.VDD" />
+    </board>
+  )
+}`
+    }
+  ])
+  const multiUnitState = useEditorStore.getState()
+  assert(['U1A', 'U1B', 'U1C'].every(name => multiUnitState.placedComponents.some(component => component.name === name)), 'multi-unit import should preserve U1A/U1B/U1C instance names')
+  const multiUnitSymbols = extractAllSymbols(multiUnitState.fsMap)
+  assert(multiUnitSymbols.some(symbol => symbol.name === 'UnitA' && symbol.ports.some(port => port.name === 'PA0')), 'multi-unit import should preserve UnitA port')
+  assert(multiUnitSymbols.some(symbol => symbol.name === 'UnitB' && symbol.ports.some(port => port.name === 'PB0')), 'multi-unit import should preserve UnitB port')
+  assert(multiUnitSymbols.some(symbol => symbol.name === 'UnitC' && symbol.ports.some(port => port.name === 'VDD')), 'multi-unit import should preserve UnitC power port')
 
   // Cross-workspace availability: a created subcircuit must persist in workspace model.
   useEditorStore.getState().createWorkspace('WS Persist A')
@@ -1087,8 +1683,63 @@ export default function EFR32PowerConnections() {
   ])
 
   const afterCreateState = useEditorStore.getState()
+  const persistedBlockSource = afterCreateState.workspaces[wsPersistA].fsMap['subcircuits/PersistedBlock.tsx'] || ''
+  assertGeneratedTsxExportCompatibility(persistedBlockSource, 'PersistedBlock export')
   assert(!!afterCreateState.workspaces[wsPersistA].fsMap['subcircuits/PersistedBlock.tsx'], 'created subcircuit not persisted into workspace fsMap')
   assert(afterCreateState.workspaces[wsPersistA].fsMap['subcircuits/PersistedBlock.tsx'].includes('export const ports = ["IN", "OUT"] as const'), 'created subcircuit should preserve multiple public ports in file output')
+  assert(afterCreateState.workspaces[wsPersistA].fsMap['subcircuits/PersistedBlock.tsx'].includes('<port name="L1"'), 'customchip export should preserve L1 as a real tscircuit symbol port')
+  assert(afterCreateState.workspaces[wsPersistA].fsMap['subcircuits/PersistedBlock.tsx'].includes('<port name="R1"'), 'customchip export should preserve R1 as a real tscircuit symbol port')
+  assert(afterCreateState.workspaces[wsPersistA].fsMap['subcircuits/PersistedBlock.tsx'].includes('pin1: "L1"'), 'customchip export should map physical pin1 to editor pin L1')
+  assert(afterCreateState.workspaces[wsPersistA].fsMap['subcircuits/PersistedBlock.tsx'].includes('pin2: "R1"'), 'customchip export should map physical pin2 to editor pin R1')
+  assert(!afterCreateState.workspaces[wsPersistA].fsMap['subcircuits/PersistedBlock.tsx'].includes('footprint="soic8"'), 'editor-created logical CustomChip should not invent a SOIC-8 footprint')
+
+  const customChipRuntimeJson = await renderTscircuitCoreCircuitJson(
+    React.createElement('board', null,
+      React.createElement('chip', {
+        name: 'U1',
+        schX: 0,
+        schY: 0,
+        pinLabels: { pin1: 'L1', pin2: 'L2', pin3: 'L3', pin4: 'L4', pin5: 'R1', pin6: 'R2', pin7: 'R3', pin8: 'R4' },
+        symbol: React.createElement('symbol', null,
+          React.createElement('port', { name: 'L1', schX: -2, schY: 4 }),
+          React.createElement('port', { name: 'L2', schX: -2, schY: 2 }),
+          React.createElement('port', { name: 'L3', schX: -2, schY: 0 }),
+          React.createElement('port', { name: 'L4', schX: -2, schY: -2 }),
+          React.createElement('port', { name: 'R1', schX: 2, schY: 4 }),
+          React.createElement('port', { name: 'R2', schX: 2, schY: 2 }),
+          React.createElement('port', { name: 'R3', schX: 2, schY: 0 }),
+          React.createElement('port', { name: 'R4', schX: 2, schY: -2 })
+        )
+      }),
+      React.createElement('net', { name: 'GND' }),
+      React.createElement('trace', { from: '.U1 > .L2', to: 'net.GND' }),
+      React.createElement('trace', { from: '.U1 > .R1', to: 'net.GND' })
+    )
+  )
+  const customChipRuntimeErrors = getBlockingTscircuitErrors(customChipRuntimeJson)
+  assert(customChipRuntimeErrors.length === 0, `tscircuit core should resolve CustomChip L2/R1 selectors: ${JSON.stringify(customChipRuntimeErrors)}`)
+  const runtimePortHints = customChipRuntimeJson
+    .filter(element => element.type === 'source_port')
+    .flatMap(element => element.port_hints || [])
+  assert(runtimePortHints.includes('L2') && runtimePortHints.includes('R1'), 'tscircuit core Circuit JSON should preserve CustomChip L2/R1 port hints')
+
+  function RuntimePowerModule(props: { name: string; connections?: { VIN?: string } }) {
+    return React.createElement('subcircuit', { name: props.name },
+      React.createElement('port', { name: 'VIN' }),
+      React.createElement('chip', { name: 'U1', schX: 0, schY: 0, pinLabels: { pin1: 'pin1' } }),
+      React.createElement('trace', { from: '.U1 > .pin1', to: props.connections?.VIN ?? 'net.VIN' })
+    )
+  }
+  const interfaceRuntimeJson = await renderTscircuitCoreCircuitJson(
+    React.createElement('board', null,
+      React.createElement('net', { name: 'BATTERY' }),
+      React.createElement(RuntimePowerModule, { name: 'PM1', connections: { VIN: 'net.BATTERY' } })
+    )
+  )
+  const interfaceRuntimeErrors = getBlockingTscircuitErrors(interfaceRuntimeJson)
+  assert(interfaceRuntimeErrors.length === 0, `tscircuit core should resolve subcircuit InterfacePort connections: ${JSON.stringify(interfaceRuntimeErrors)}`)
+  assert(interfaceRuntimeJson.some(element => element.type === 'source_net' && element.name === 'BATTERY'), 'tscircuit core Circuit JSON should preserve parent net mapped through InterfacePort connections')
+  assert(interfaceRuntimeJson.some(element => element.type === 'source_port' && (element.port_hints || []).includes('VIN')), 'tscircuit core Circuit JSON should preserve InterfacePort VIN as a source port')
 
   const layoutProbe = await layoutCircuit(
     [

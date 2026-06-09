@@ -1,5 +1,6 @@
 import { getCatalogItem } from '../../catalog'
 import type { PlacedComponent, WireConnection } from '../../types/catalog'
+import type { ElectricalGraphModel } from '../../types/electricalGraph'
 import type {
   RawBlock,
   RawBlockGraph,
@@ -7,6 +8,7 @@ import type {
   RawNet,
   BlockKind,
 } from '../../types/blockDiagram'
+import { buildElectricalGraphModel } from '../../net/electricalGraph'
 
 const GLOBAL_NET_NAMES = new Set([
   'GND',
@@ -54,6 +56,7 @@ const CARRIER_TYPES = new Set([
   'net',
   'netport',
   'netlabel',
+  'powersymbol',
 ])
 
 const DECORATION_TYPES = new Set([
@@ -65,43 +68,6 @@ const DECORATION_TYPES = new Set([
   'schematictext',
   'trace',
 ])
-
-class DSU {
-  private parent = new Map<string, string>()
-
-  find(x: string): string {
-    const p = this.parent.get(x)
-
-    if (!p) {
-      this.parent.set(x, x)
-      return x
-    }
-
-    if (p === x) return x
-
-    const root = this.find(p)
-    this.parent.set(x, root)
-
-    return root
-  }
-
-  union(a: string, b: string) {
-    const ra = this.find(a)
-    const rb = this.find(b)
-
-    if (ra === rb) return
-
-    if (ra < rb) this.parent.set(rb, ra)
-    else this.parent.set(ra, rb)
-  }
-}
-
-function endpointKey(endpoint: {
-  componentId: string
-  pinName: string
-}) {
-  return `${endpoint.componentId}:${endpoint.pinName}`
-}
 
 function isDecoration(component?: PlacedComponent) {
   return !!component && DECORATION_TYPES.has(component.catalogId)
@@ -177,76 +143,37 @@ function getComponentCategory(component: PlacedComponent) {
   return getCatalogItem(component.catalogId)?.metadata?.category || 'Other'
 }
 
-function buildElectricalNets(
-  components: PlacedComponent[],
-  wires: WireConnection[],
-): RawNet[] {
-  const byId = new Map(components.map((c) => [c.id, c]))
-  const uf = new DSU()
-  const endpointComponent = new Map<string, string>()
+function buildRawNetsFromElectricalGraph(graph: ElectricalGraphModel): RawNet[] {
+  const componentIdsByNetId = new Map<string, Set<string>>()
+  const endpointCountByNetId = new Map<string, number>()
 
-  for (const wire of wires) {
-    const fromComp = byId.get(wire.from.componentId)
-    const toComp = byId.get(wire.to.componentId)
-
-    if (!fromComp || !toComp) continue
-
-    const a = endpointKey(wire.from)
-    const b = endpointKey(wire.to)
-
-    endpointComponent.set(a, wire.from.componentId)
-    endpointComponent.set(b, wire.to.componentId)
-
-    uf.union(a, b)
+  const addComponent = (netId: string, componentId: string) => {
+    const componentIds = componentIdsByNetId.get(netId) || new Set<string>()
+    componentIds.add(componentId)
+    componentIdsByNetId.set(netId, componentIds)
+    endpointCountByNetId.set(netId, (endpointCountByNetId.get(netId) || 0) + 1)
   }
 
-  const rootToComponents = new Map<string, Set<string>>()
-  const rootToNetNames = new Map<string, Set<string>>()
-
-  endpointComponent.forEach((componentId, epKey) => {
-    const root = uf.find(epKey)
-    const comp = byId.get(componentId)
-
-    if (!rootToComponents.has(root)) {
-      rootToComponents.set(root, new Set())
+  graph.connections.forEach((connection) => {
+    if (connection.type === 'pin-to-net') {
+      addComponent(connection.netId, connection.pin.componentId)
+      return
     }
 
-    rootToComponents.get(root)!.add(componentId)
-
-    const netName = normalizedNetishName(comp)
-
-    if (
-      netName &&
-      (GLOBAL_NET_NAMES.has(netName) ||
-        comp?.catalogId === 'net' ||
-        comp?.catalogId === 'netport' ||
-        comp?.catalogId === 'netlabel')
-    ) {
-      if (!rootToNetNames.has(root)) {
-        rootToNetNames.set(root, new Set())
-      }
-
-      rootToNetNames.get(root)!.add(netName)
-    }
+    addComponent(connection.netId, connection.portId)
   })
 
-  const nets: RawNet[] = []
-  let i = 1
-
-  for (const [root, componentSet] of rootToComponents.entries()) {
-    const componentIds = [...componentSet]
-    const explicitNames = [...(rootToNetNames.get(root) ?? new Set<string>())]
-    const name = explicitNames[0] || `NET_${i++}`
-
-    nets.push({
-      id: root,
-      name,
-      componentIds,
-      endpointCount: componentIds.length,
+  return graph.nets
+    .map((net, index) => {
+      const componentIds = [...(componentIdsByNetId.get(net.id) || new Set<string>())]
+      return {
+        id: net.id,
+        name: String(net.name || `NET_${index + 1}`),
+        componentIds,
+        endpointCount: endpointCountByNetId.get(net.id) || componentIds.length,
+      }
     })
-  }
-
-  return nets
+    .filter(net => net.componentIds.length > 0)
 }
 
 /**
@@ -339,7 +266,8 @@ export function buildRawBlockGraph(
 ): RawBlockGraph {
   const visibleComponents = placedComponents.filter((c) => !isDecoration(c))
   const byId = new Map(visibleComponents.map((c) => [c.id, c]))
-  const nets = buildElectricalNets(visibleComponents, wires)
+  const electricalGraph = buildElectricalGraphModel(visibleComponents, wires)
+  const nets = buildRawNetsFromElectricalGraph(electricalGraph)
 
   const carrierIds = new Set(
     visibleComponents.filter((c) => isCarrier(c)).map((c) => c.id),
@@ -414,17 +342,19 @@ export function buildRawBlockGraph(
               members.find((m) => isActive(m) || isSupplyLike(m)) || anchor,
             )} block`
 
-    const portCount =
+    const portNames =
       anchor.catalogId === 'subcircuit-instance'
-        ? ((anchor.props.ports as string[] | undefined) || []).length
-        : 0
+        ? ((anchor.props.ports as string[] | undefined) || []).map(String).filter(Boolean)
+        : []
+    const portCount = portNames.length
+    const portSummary = portNames.length > 0 ? ` • ${portNames.join(', ')}` : ''
 
     rawBlocks.push({
       id: anchorId,
       title,
       subtitle:
         anchor.catalogId === 'subcircuit-instance'
-          ? `Subcircuit • ${portCount} ports`
+          ? `Subcircuit • ${portCount} ports${portSummary}`
           : `${categories.join(' · ')} • ${members.length} part${
               members.length > 1 ? 's' : ''
             }`,

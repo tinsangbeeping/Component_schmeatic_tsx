@@ -111,6 +111,32 @@ export const NetItem: CatalogItem = {
   }
 }
 
+// Power Symbol catalog item
+export const PowerSymbolItem: CatalogItem = {
+  metadata: {
+    id: 'powersymbol',
+    label: 'Power Symbol',
+    kind: 'part',
+    category: 'Connectivity',
+    description: 'Place GND or supply as a named net anchor',
+    editablePropsSchema: {
+      net: {
+        type: 'select',
+        label: 'Net',
+        default: 'GND',
+        options: ['GND', '3V3', '5V', 'VCC', 'DVDD']
+      }
+    },
+    defaultProps: {
+      name: 'GND',
+      netName: 'GND',
+      net: 'GND'
+    }
+  },
+  // UI command only. Dropping creates net + netport + netlabel internally.
+  emitTSX: () => ''
+}
+
 // Jumper catalog item
 export const JumperItem: CatalogItem = {
   metadata: {

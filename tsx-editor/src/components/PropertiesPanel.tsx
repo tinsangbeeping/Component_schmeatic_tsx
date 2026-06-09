@@ -229,7 +229,8 @@ export const PropertiesPanel: React.FC = () => {
   const catalogItem = getCatalogItem(selectedComponent.catalogId)
   const isSubcircuitInstance = selectedComponent.catalogId === 'subcircuit-instance'
   const isSheetInstance = selectedComponent.catalogId === 'sheet-instance'
-  if (!catalogItem && !isSubcircuitInstance && !isSheetInstance) return null
+  const isInterfacePort = selectedComponent.catalogId === 'public-port'
+  if (!catalogItem && !isSubcircuitInstance && !isSheetInstance && !isInterfacePort) return null
 
   const handleDelete = () => {
     removePlacedComponent(selectedComponent.id)
@@ -282,6 +283,44 @@ export const PropertiesPanel: React.FC = () => {
           >
             Delete
           </button>
+        </div>
+      </div>
+    )
+  }
+
+  if (isInterfacePort) {
+    const handleInterfaceNameChange = (value: string) => {
+      updatePlacedComponent(selectedComponent.id, {
+        name: value,
+        props: {
+          ...selectedComponent.props,
+          publicPortName: value
+        }
+      })
+    }
+
+    return (
+      <div className="right-panel">
+        <div className="panel-header">
+          InterfacePort
+          <button
+            className="btn btn-secondary"
+            onClick={handleDelete}
+            style={{ marginLeft: 'auto', padding: '4px 8px', fontSize: '11px' }}
+          >
+            Delete
+          </button>
+        </div>
+        <div className="properties-content">
+          <div className="property-group">
+            <label className="property-label">Port Name</label>
+            <input
+              type="text"
+              className="property-input"
+              value={String(selectedComponent.props.publicPortName || selectedComponent.name || '')}
+              onChange={(event) => handleInterfaceNameChange(event.target.value)}
+            />
+          </div>
         </div>
       </div>
     )

@@ -15,8 +15,8 @@
  * Two pins can be on the same net (same NetId) without any visible wire between
  * them. Net membership is merged by:
  *   1. A SchematicWire explicitly connecting two pins
- *   2. A NetLabel or PowerSymbol declaring that a pin belongs to a named net
- *   3. A global power net (GND, VCC, …) that is implicitly shared
+ *   2. A NetPort or PowerSymbol declaring that a pin belongs to a named net
+ *   3. A global power net (GND, VCC, ...) that is implicitly shared
  *
  * This file contains ONLY data types. No UI state. No ELK positions.
  * All ELK / visual data lives in schematicView.ts.
@@ -95,7 +95,7 @@ export type TruthPort = {
  *
  * Sources of connections:
  *   'wire'       → an explicit visible wire segment in SchematicViewGraph
- *   'netlabel'   → a netlabel placed on a pin assigning it to a named net
+ *   'netlabel'   → legacy import source only; netlabels are visual-only now
  *   'power'      → a power-symbol declaring a pin is on a global power net
  *   'port'       → a hierarchical port linking parent and child circuits
  *   'implicit'   → VCC/GND footprint pads that need no explicit connection

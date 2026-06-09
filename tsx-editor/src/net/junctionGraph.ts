@@ -52,8 +52,12 @@ const rotatePoint = (x: number, y: number, width: number, height: number, rotati
 }
 
 const getPinOffset = (component: PlacedComponent, pinName: string): JunctionPoint => {
-  if (component.catalogId === 'netport') return { x: 0, y: 11 }
-  if (component.catalogId === 'public-port') return { x: 9, y: 9 }
+  if (component.catalogId === 'netport') {
+    const isPower = component.props.variant === 'power' || component.props.isPowerSymbol === true
+    return { x: 0, y: isPower ? 12 : 11 }
+  }
+  if (component.catalogId === 'powersymbol') return { x: 0, y: 12 }
+  if (component.catalogId === 'public-port') return { x: 0, y: 12 }
 
   if (component.catalogId === 'subcircuit-instance' || component.catalogId === 'sheet-instance') {
     const ports = (component.props.ports as string[] | undefined) || []
@@ -91,8 +95,12 @@ const getPinOffset = (component: PlacedComponent, pinName: string): JunctionPoin
 }
 
 const getComponentBaseSize = (component: PlacedComponent): { width: number; height: number } => {
-  if (component.catalogId === 'netport') return { width: 72, height: 22 }
-  if (component.catalogId === 'public-port') return { width: 18, height: 18 }
+  if (component.catalogId === 'netport') {
+    const isPower = component.props.variant === 'power' || component.props.isPowerSymbol === true
+    return isPower ? { width: 58, height: 24 } : { width: 72, height: 22 }
+  }
+  if (component.catalogId === 'powersymbol') return { width: 58, height: 24 }
+  if (component.catalogId === 'public-port') return { width: 76, height: 24 }
   if (component.catalogId === 'subcircuit-instance') {
     const portCount = ((component.props.ports as string[] | undefined) || []).length
     const rows = Math.max(1, Math.ceil(portCount / 2))
